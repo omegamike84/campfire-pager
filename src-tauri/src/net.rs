@@ -131,7 +131,19 @@ fn build_rustls_client_config(ca_pem: Option<&str>) -> Result<rustls::ClientConf
     .with_no_client_auth())
 }
 
+pub(crate) fn origin_key_pub(url_str: &str) -> Result<String, String> {
+    origin_key(url_str)
+}
+
+pub(crate) fn build_rustls_client_config_pub(ca_pem: Option<&str>) -> Result<rustls::ClientConfig, String> {
+    build_rustls_client_config(ca_pem)
+}
+
 impl NetState {
+    pub(crate) async fn get_ca_pem(&self, origin: &str) -> Option<String> {
+        self.ca_pems.lock().await.get(origin).cloned()
+    }
+
     async fn get_http_client(&self, origin: &str) -> Result<reqwest::Client, String> {
         let mut clients = self.http_clients.lock().await;
         if let Some(c) = clients.get(origin) {

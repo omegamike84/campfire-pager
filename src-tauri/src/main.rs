@@ -2,11 +2,13 @@
 
 mod net;
 mod pqc;
+mod proxy;
 mod store;
 mod tray;
 mod windows;
 
 use net::NetState;
+use proxy::ProxyState;
 use std::sync::atomic::Ordering;
 use store::StoreState;
 use tauri::{Manager, WindowEvent};
@@ -47,6 +49,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .manage(NetState::default())
+        .manage(ProxyState::default())
         .manage(StoreState::default())
         .manage(TrayState::default())
         .setup(|app| {
@@ -145,6 +148,9 @@ fn main() {
             tray::tray_show_main,
             // Pop-Out Windows
             windows::open_popout_window,
+            // LAN LiveKit WSS Loopback Proxy
+            proxy::proxy_start_wss,
+            proxy::proxy_stop_wss,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Campfire Pager");

@@ -3,6 +3,7 @@ import { emit, listen } from "@tauri-apps/api/event";
 import { isE2EESupported } from "livekit-client";
 import type { DmThread, PresenceStatus } from "@campfire/sdk/browser";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { CallOverlay } from "./components/CallOverlay";
 import { ChatView } from "./components/ChatView";
 import { ContextMenu, type ContextMenuItem } from "./components/ContextMenu";
 import { FingerprintModal } from "./components/FingerprintModal";
@@ -26,8 +27,11 @@ import {
 } from "./sdk/storeClient";
 import { AccountManager, type AccountRuntimeState } from "./services/accountManager";
 import { AvatarCache } from "./services/avatarCache";
+import { CallManager, type ActiveCallState } from "./services/callManager";
 import { EmojiCache } from "./services/emojiCache";
+import { AttachmentCache } from "./services/fileTransfer";
 import { maybeNotify } from "./services/notifications";
+import { P2pTransferManager, type TransferProgress } from "./services/p2pTransfer";
 import { playCue } from "./services/sounds";
 import {
   DEFAULT_PREFERENCES,
@@ -54,6 +58,20 @@ export function App() {
   const manager = useMemo(() => new AccountManager(), []);
   const avatarCache = useMemo(() => new AvatarCache(), []);
   const emojiCache = useMemo(() => new EmojiCache(), []);
+  const callManager = useMemo(() => new CallManager(), []);
+  const attachmentCache = useMemo(() => new AttachmentCache(), []);
+  const p2pManager = useMemo(() => new P2pTransferManager(), []);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const pendingFileCtxRef = useRef<{ accountKey: string; channelId: string; p2p: boolean } | null>(null);
+  const [activeCall, setActiveCall] = useState<ActiveCallState | null>(null);
+  const [incomingCall, setIncomingCall] = useState<{
+    accountKey: string;
+    dmId: string;
+    callId: string;
+    callerName: string;
+    isVideo: boolean;
+  } | null>(null);
+  const [transfers, setTransfers] = useState<TransferProgress[]>([]);
   const [keystore, setKeystore] = useState<KeystoreStatus | null>(null);
   const [prefs, setPrefs] = useState<PagerPreferences>(DEFAULT_PREFERENCES);
   const prefsRef = useRef<PagerPreferences>(DEFAULT_PREFERENCES);
@@ -141,11 +159,13 @@ export function App() {
 
     return () => {
       alive = false;
+      void callManager.leaveCall();
       manager.dispose();
       avatarCache.dispose();
       emojiCache.dispose();
+      attachmentCache.dispose();
     };
-  }, [manager, avatarCache, emojiCache]);
+  }, [manager, avatarCache, emojiCache, callManager, attachmentCache]);
 
   const reloadConversationMessages = async (accountKey: string, channelId: string) => {
     const cached = await storeListMessages(accountKey, channelId, 500).catch(() => []);
@@ -255,6 +275,8 @@ export function App() {
   useEffect(() => {
     if (!keystore?.unlocked) return;
     const unsubs: Array<() => void> = [];
+    unsubs.push(callManager.onChange(setActiveCall));
+    unsubs.push(p2pManager.onChange(setTransfers));
 
     void (async () => {
       const mcs = await storeListMetaContacts();
@@ -302,6 +324,29 @@ export function App() {
         );
       } else if (ev.type === "key_changed") {
         flashToast(`Security warning: key changed for peer ${ev.userId}`);
+      } else if (ev.type === "dm_call") {
+        const et = String(ev.payload.event_type ?? "");
+        const acc = manager.getAccount(ev.accountKey);
+        if (et === "dm_call_ringing" && ev.payload.caller_id !== acc?.payload.user_id) {
+          const callerName = String(ev.payload.caller_display_name ?? ev.payload.caller_username ?? "Caller");
+          const isVideo = ev.payload.call_type === "video";
+          setIncomingCall({
+            accountKey: ev.accountKey,
+            dmId: String(ev.payload.dm_id),
+            callId: String(ev.payload.call_id),
+            callerName,
+            isVideo,
+          });
+          playCue(prefsRef.current, "ring");
+          void maybeNotify(prefsRef.current, "call", "Incoming Call", `${callerName} (${isVideo ? "Video" : "Audio"})`);
+        } else if (et === "dm_call_ended" || et === "dm_call_declined") {
+          setIncomingCall((cur) => (cur && cur.callId === String(ev.payload.call_id) ? null : cur));
+        }
+      } else if (ev.type === "p2p_signal") {
+        const acc = manager.getAccount(ev.accountKey);
+        if (acc) {
+          void p2pManager.handleIncomingSignal(acc, ev.payload).catch((err) => flashToast(`P2P error: ${String(err)}`));
+        }
       }
     });
     unsubs.push(off);
@@ -401,6 +446,71 @@ export function App() {
     });
   };
 
+  const startCall = async (accountKey: string, dmId: string, video: boolean, title: string) => {
+    const acc = manager.getAccount(accountKey);
+    if (!acc) return;
+    try {
+      const state = await acc.client.ringDmCall(dmId, video ? "video" : "audio");
+      await callManager.joinCall(acc, dmId, state.call_id, title, video);
+    } catch (err) {
+      flashToast(`Call failed: ${String(err)}`);
+    }
+  };
+
+  const triggerFilePicker = (accountKey: string, channelId: string, p2p: boolean) => {
+    pendingFileCtxRef.current = { accountKey, channelId, p2p };
+    fileInputRef.current?.click();
+  };
+
+  const handleFileChosen = async (file: File) => {
+    const ctx = pendingFileCtxRef.current;
+    pendingFileCtxRef.current = null;
+    if (!ctx) return;
+    const acc = manager.getAccount(ctx.accountKey);
+    if (!acc) return;
+    const dm = acc.dms.find((d) => d.channel_id === ctx.channelId);
+
+    if (ctx.p2p) {
+      if (!dm || dm.is_group) {
+        flashToast("Direct P2P transfers require an online 1:1 DM.");
+        return;
+      }
+      const epoch = acc.client.getLatestChannelCek(ctx.channelId)?.epoch ?? dm.current_key_epoch ?? 1;
+      try {
+        await p2pManager.sendFileDirect(acc, dm.dm_id, dm.peer_id, epoch, file);
+      } catch (err) {
+        flashToast(`P2P transfer failed: ${String(err)}`);
+      }
+      return;
+    }
+
+    try {
+      const res = await attachmentCache.uploadEncryptedAttachment(acc, ctx.channelId, file);
+      if (res.suggestP2p) {
+        const peerFriend = dm && !dm.is_group ? acc.friends.find((f) => f.peer_user_id === dm.peer_id) : undefined;
+        if (dm && peerFriend && peerFriend.presence && peerFriend.presence !== "offline") {
+          const ok = window.confirm(
+            `"${file.name}" exceeds the server upload limit. Send it directly to ${dm.peer_display_name} via encrypted P2P instead?`,
+          );
+          if (ok) {
+            const epoch = acc.client.getLatestChannelCek(ctx.channelId)?.epoch ?? dm.current_key_epoch ?? 1;
+            await p2pManager.sendFileDirect(acc, dm.dm_id, dm.peer_id, epoch, file);
+          }
+        } else {
+          flashToast("File exceeds server upload limit and peer is offline for direct P2P.");
+        }
+        return;
+      }
+      if (res.meta) {
+        const env = { v: 1, kind: "text" as const, body: `📎 Sent file: ${res.meta.filename}`, attachments: [res.meta] };
+        await acc.client.sendMessage(ctx.channelId, env as any);
+        flashToast(`Sent encrypted attachment: ${res.meta.filename}`);
+      }
+    } catch (err) {
+      flashToast(`Upload failed: ${String(err)}`);
+    }
+  };
+
   if (!keystore) {
     return (
       <div class="empty-stage">
@@ -438,8 +548,8 @@ export function App() {
         onOpenNewGroupDm={() => setGroupDmModal({ open: true, existing: null })}
         onOpenConversation={(conv, forcePopout) => openConversation(conv, forcePopout)}
         onContextMenu={(x, y, items) => setCtxMenu({ x, y, items })}
-        onStartCall={(_ak, _dmId, video, title) => flashToast(`${video ? "Video" : "Audio"} call to ${title} arrives in Phase 4`)}
-        onSendFile={() => flashToast("Encrypted file transfers arrive in Phase 4")}
+        onStartCall={(ak, dmId, video, title) => void startCall(ak, dmId, video, title)}
+        onSendFile={(ak, chId, p2p) => triggerFilePicker(ak, chId, p2p)}
         onVerifyFingerprint={(ak, uid, name, chId) =>
           setFingerprintTarget({ accountKey: ak, peerUserId: uid, peerName: name, channelId: chId })
         }
@@ -495,6 +605,25 @@ export function App() {
       />
 
       <main class="canvas">
+        <input
+          ref={fileInputRef}
+          type="file"
+          style={{ display: "none" }}
+          onChange={(e) => {
+            const input = e.target as HTMLInputElement;
+            const file = input.files?.[0];
+            input.value = "";
+            if (file) void handleFileChosen(file);
+          }}
+        />
+        {activeCall && (
+          <CallOverlay
+            call={activeCall}
+            onToggleMic={() => void callManager.toggleMic()}
+            onToggleCam={() => void callManager.toggleCamera()}
+            onEndCall={() => void callManager.leaveCall(manager.getAccount(activeCall.accountKey))}
+          />
+        )}
         {openConvs.length > 0 && (
           <div class="conv-tabs">
             {openConvs.map((c) => {
@@ -532,8 +661,14 @@ export function App() {
             onEditMessage={(mid, body) => editMessage(activeConv.accountKey, activeConv.channelId, mid, body)}
             onDeleteMessage={(mid) => deleteMessage(activeConv.accountKey, activeConv.channelId, mid)}
             onPopOut={() => openConversation(activeConv, true)}
-            onStartCall={(video) => flashToast(`${video ? "Video" : "Audio"} call arrives in Phase 4`)}
-            onSendFile={() => flashToast("Encrypted file transfers arrive in Phase 4")}
+            onStartCall={(video) => {
+              const dm = activeAcc.dms.find((d) => d.channel_id === activeConv.channelId);
+              if (dm) void startCall(activeConv.accountKey, dm.dm_id, video, activeConv.title);
+            }}
+            onSendFile={(p2p) => triggerFilePicker(activeConv.accountKey, activeConv.channelId, p2p)}
+            onDownloadAttachment={(meta) => {
+              void attachmentCache.downloadAndSave(activeAcc, activeConv.channelId, meta).catch((err) => flashToast(String(err)));
+            }}
             onManageGroup={() => {
               const dm = activeAcc.dms.find((d) => d.channel_id === activeConv.channelId);
               if (dm) setGroupDmModal({ open: true, existing: { accountKey: activeConv.accountKey, dm } });
@@ -641,6 +776,67 @@ export function App() {
           channelId={fingerprintTarget.channelId}
           onClose={() => setFingerprintTarget(null)}
         />
+      )}
+
+      {transfers.length > 0 && (
+        <div class="transfer-bar" style={{ position: "fixed", left: "276px", right: "16px", bottom: "12px", border: "1px solid var(--border-subtle)", borderRadius: "8px", zIndex: 70 }}>
+          {transfers.map((t) => {
+            const pct = t.bytesTotal > 0 ? Math.round((t.bytesDone / t.bytesTotal) * 100) : 0;
+            return (
+              <div key={t.transferId} class="stack" style={{ gap: "2px" }}>
+                <div class="row-between small">
+                  <span>{t.direction === "send" ? "↑" : "↓"} P2P {t.filename} ({t.status}{t.error ? `: ${t.error}` : ""})</span>
+                  {(t.status === "negotiating" || t.status === "transferring") && (
+                    <button class="icon-btn" onClick={() => p2pManager.cancel(t.transferId)}>Cancel</button>
+                  )}
+                </div>
+                <div class="progress-track">
+                  <div class="progress-fill" style={{ width: `${pct}%` }} />
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {incomingCall && (
+        <div class="modal-backdrop">
+          <div class="panel-card modal-card">
+            <h2 class="panel-title">Incoming {incomingCall.isVideo ? "Video" : "Audio"} Call</h2>
+            <p class="muted">{incomingCall.callerName} is calling you with PQ/SFrame E2EE.</p>
+            <div class="row-end">
+              <button
+                class="btn btn-danger"
+                onClick={() => {
+                  const acc = manager.getAccount(incomingCall.accountKey);
+                  if (acc) void acc.client.declineDmCall(incomingCall.dmId, incomingCall.callId).catch(() => {});
+                  setIncomingCall(null);
+                }}
+              >
+                Decline
+              </button>
+              <button
+                class="btn btn-primary"
+                onClick={() => {
+                  const cur = incomingCall;
+                  setIncomingCall(null);
+                  const acc = manager.getAccount(cur.accountKey);
+                  if (!acc) return;
+                  void (async () => {
+                    try {
+                      await acc.client.acceptDmCall(cur.dmId, cur.callId);
+                      await callManager.joinCall(acc, cur.dmId, cur.callId, cur.callerName, cur.isVideo);
+                    } catch (err) {
+                      flashToast(`Failed joining call: ${String(err)}`);
+                    }
+                  })();
+                }}
+              >
+                Accept
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {ctxMenu && (
