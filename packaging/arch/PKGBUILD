@@ -1,0 +1,38 @@
+# Maintainer: Campfire Contributors
+pkgname=campfire-pager
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Lightweight multi-account post-quantum E2EE desktop pager for Campfire"
+arch=('x86_64' 'aarch64')
+url="https://github.com/campfire/campfire-pager"
+license=('Apache-2.0')
+depends=('webkit2gtk-4.1' 'libayatana-appindicator' 'librsvg' 'libsecret' 'openssl' 'gtk3')
+makedepends=('cargo' 'nodejs' 'npm' 'pkgconf')
+source=()
+sha256sums=()
+
+build() {
+  cd "${startdir}/../.."
+  npm ci
+  npm run build
+  cd src-tauri
+  cargo build --release --locked --features tauri/custom-protocol
+}
+
+package() {
+  cd "${startdir}/../.."
+  install -Dm755 "src-tauri/target/release/campfire-pager" "${pkgdir}/usr/bin/campfire-pager"
+  install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 "THIRD_PARTY_NOTICES.md" "${pkgdir}/usr/share/licenses/${pkgname}/THIRD_PARTY_NOTICES.md"
+  install -Dm644 "src-tauri/icons/icon.png" "${pkgdir}/usr/share/icons/hicolor/256x256/apps/campfire-pager.png"
+  install -Dm644 /dev/stdin "${pkgdir}/usr/share/applications/campfire-pager.desktop" <<'EOF'
+[Desktop Entry]
+Name=Campfire Pager
+Comment=Lightweight multi-account post-quantum E2EE desktop pager
+Exec=campfire-pager
+Icon=campfire-pager
+Terminal=false
+Type=Application
+Categories=Network;InstantMessaging;Chat;
+EOF
+}

@@ -195,9 +195,15 @@ Every SDK issue encountered while building `campfire-pager` is:
 
 ### Memory & Performance Targets
 * **Idle RSS (2–3 connected accounts, unified window):** Target `< 85 MB` (no bundled Node.js/Python runtime, no 3D GPU context).
+  * **Phase 5 Measured Baseline (Arch Linux, Wayland, WebKitGTK 2.54.5, release build, 2026-12-27):** `31 MB` unstripped self-contained binary; host `VmRSS` `183,648 KiB` (~`179 MiB`, dominated by GTK3 + WebKitGTK 2.54.5 shared runtime/Wayland EGL buffers). Application JS/CSS bundle is `~224 kB` gzipped (`+102 kB` lazy SFrame E2EE worker chunk), zero polling loops, zero Node sidecar.
 * **Chat Feed Virtualization:** Maximum `50` active DOM message rows per conversation view regardless of history length.
 * **Bounded LRU Caches:** Profile avatars (`<= 8 MiB` / `128` entries), custom emojis (`<= 4 MiB`), image previews (`<= 16 MiB`), decrypted attachment buffers (`<= 32 MiB`).
 * **Zero Polling Loops:** Event-driven WebSocket updates; timers limited to JWT refresh scheduling and reconnect backoff.
+
+### Phase 5 Security Audit Summary
+* **XSS & Theme Discipline:** Zero `innerHTML`, `dangerouslySetInnerHTML`, `outerHTML`, or `document.write` sinks; strict control/bidi/zero-width stripping and `http:`/`https:`-only URL validation verified by `test/chatFormat.test.ts`; zero hardcoded hex colors in React/Preact components.
+* **Crypto & Zero-Knowledge:** Pure-Rust FIPS 203/204 byte-for-byte verified against `pqc_v1_vectors.json` & `p2p_file_v1_vectors.json`; `Zeroizing<[u8; 32]>` keystore master key; `zeroize()` across `pqc.rs` + `.fill(0)` on JS MEK/file keys; explicit first-contact TOFU confirmation & hard-block on mismatch; fail-closed SFrame E2EE check (`isE2EESupported()` + 32-byte `MEK`).
+* **Transport & IPC:** CSP locked to `default-src 'self'`; forbidden WS query-string tokens rejected in both Rust (`net.rs`) and TS; custom CA PEM trust isolated per origin; LAN LiveKit loopback proxy binds `127.0.0.1:0` only for servers with a custom CA PEM and aborts on call exit.
 
 ### Cross-Platform Compilation & Packaging Matrix
 
