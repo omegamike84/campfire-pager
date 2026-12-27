@@ -3,10 +3,13 @@
 mod net;
 mod pqc;
 mod store;
+mod tray;
 
 use net::NetState;
+use std::sync::atomic::Ordering;
 use store::StoreState;
-use tauri::Manager;
+use tauri::{Manager, WindowEvent};
+use tray::TrayState;
 
 #[tauri::command]
 fn get_process_rss_kb() -> u64 {
@@ -44,12 +47,29 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .manage(NetState::default())
         .manage(StoreState::default())
+        .manage(TrayState::default())
         .setup(|app| {
             let store_state = app.state::<StoreState>();
             if let Err(err) = store::init_store_for_app(app.handle(), &store_state) {
                 eprintln!("Campfire Pager store init error: {err}");
             }
+            let tray_state = app.state::<TrayState>();
+            tray::init_tray(app.handle(), &tray_state);
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let tray_state = window.app_handle().state::<TrayState>();
+                if tray_state.available.load(Ordering::Relaxed)
+                    && tray_state.close_to_tray.load(Ordering::Relaxed)
+                {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_process_rss_kb,
@@ -117,6 +137,11 @@ fn main() {
             store::store_list_messages,
             store::store_delete_cached_message,
             store::store_search_messages,
+            // System Tray
+            tray::tray_is_available,
+            tray::tray_set_behavior,
+            tray::tray_set_unread_badge,
+            tray::tray_show_main,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Campfire Pager");

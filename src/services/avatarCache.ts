@@ -1,0 +1,110 @@
+import type { CampfirePortableClient } from "@campfire/sdk/browser";
+
+interface CachedAvatar {
+  url: string;
+  bytes: number;
+  etag: string | null;
+}
+
+const MAX_AVATAR_ENTRIES = 128;
+const MAX_AVATAR_BYTES = 8 * 1024 * 1024; // 8 MiB bounded LRU
+
+export class AvatarCache {
+  private map = new Map<string, CachedAvatar>();
+  private totalBytes = 0;
+  private inflight = new Map<string, Promise<string | null>>();
+
+  private key(accountKey: string, userId: string): string {
+    return `${accountKey}::${userId}`;
+  }
+
+  getCached(accountKey: string, userId: string): string | null {
+    const k = this.key(accountKey, userId);
+    const entry = this.map.get(k);
+    if (!entry) return null;
+    this.map.delete(k);
+    this.map.set(k, entry);
+    return entry.url;
+  }
+
+  invalidate(accountKey: string, userId: string): void {
+    const k = this.key(accountKey, userId);
+    const entry = this.map.get(k);
+    if (entry) {
+      URL.revokeObjectURL(entry.url);
+      this.totalBytes -= entry.bytes;
+      this.map.delete(k);
+    }
+  }
+
+  async fetchAvatar(
+    accountKey: string,
+    client: CampfirePortableClient,
+    userId: string,
+  ): Promise<string | null> {
+    const k = this.key(accountKey, userId);
+    const existing = this.inflight.get(k);
+    if (existing) return existing;
+
+    const prev = this.map.get(k);
+    const promise = client
+      .getUserAvatar(userId, { ifNoneMatch: prev?.etag ?? null })
+      .then((res) => {
+        if (res.notModified && prev) {
+          this.map.delete(k);
+          this.map.set(k, prev);
+          return prev.url;
+        }
+        if (!res.data || res.data.byteLength === 0) return null;
+        if (prev) {
+          URL.revokeObjectURL(prev.url);
+          this.totalBytes -= prev.bytes;
+          this.map.delete(k);
+        }
+        const safeCopy = new Uint8Array(res.data.byteLength);
+        safeCopy.set(res.data);
+        const blob = new Blob([safeCopy], { type: res.mimeType ?? "image/png" });
+        const url = URL.createObjectURL(blob);
+        this.map.set(k, { url, bytes: safeCopy.byteLength, etag: res.etag });
+        this.totalBytes += safeCopy.byteLength;
+        this.evictIfNeeded();
+        return url;
+      })
+      .catch(() => prev?.url ?? null)
+      .finally(() => {
+        this.inflight.delete(k);
+      });
+
+    this.inflight.set(k, promise);
+    return promise;
+  }
+
+  private evictIfNeeded(): void {
+    while (this.map.size > MAX_AVATAR_ENTRIES || this.totalBytes > MAX_AVATAR_BYTES) {
+      const oldestKey = this.map.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.map.get(oldestKey)!;
+      URL.revokeObjectURL(oldest.url);
+      this.totalBytes -= oldest.bytes;
+      this.map.delete(oldestKey);
+    }
+  }
+
+  dispose(): void {
+    for (const entry of this.map.values()) {
+      URL.revokeObjectURL(entry.url);
+    }
+    this.map.clear();
+    this.totalBytes = 0;
+  }
+}
+
+export function userInitials(name: string): string {
+  const cleaned = name.trim();
+  if (!cleaned) return "?";
+  const parts = cleaned.split(/\s+/);
+  if (parts.length >= 2) {
+    return `${parts[0][0] ?? ""}${parts[1][0] ?? ""}`.toUpperCase();
+  }
+  return cleaned.slice(0, 2).toUpperCase();
+}

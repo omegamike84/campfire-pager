@@ -4,7 +4,7 @@ export type ThemeMode = "system" | "dark" | "light";
 export type DoubleClickAction = "open_tab" | "pop_out";
 export type UnlockMode = "os_keyring" | "master_passphrase";
 export type ConnectionState = "connected" | "connecting" | "reconnecting" | "auth_required" | "offline";
-export type DisplayPresence = PresenceStatus | "unknown";
+export type DisplayPresence = PresenceStatus | "offline" | "unknown";
 
 export interface PagerPreferences {
   theme_mode: ThemeMode;
