@@ -1,0 +1,1308 @@
+//! Pure-Rust CampfireCrypto v1 (`mlkem768-mldsa65-aes256gcm-v1`) implementation.
+//!
+//! Uses pure-Rust FIPS 203 (`fips203::ml_kem_768`), FIPS 204 (`fips204::ml_dsa_65`),
+//! `x25519-dalek`, `ed25519-dalek`, `aes-gcm`, `hkdf`, `hmac`, `sha2`, `argon2`,
+//! and `zeroize` — zero C/`liboqs`/system OpenSSL dependency across Win/macOS/Linux.
+
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
+use argon2::{Algorithm, Argon2, Params, Version};
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use ed25519_dalek::{Signature as EdSignature, Signer, SigningKey, Verifier, VerifyingKey};
+use fips203::ml_kem_768;
+use fips203::traits::{Decaps, Encaps, KeyGen as KemKeyGen, SerDes as KemSerDes};
+use fips204::ml_dsa_65;
+use fips204::traits::{KeyGen as DsaKeyGen, SerDes as DsaSerDes, Signer as DsaSigner, Verifier as DsaVerifier};
+use hkdf::Hkdf;
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha384};
+use subtle::ConstantTimeEq;
+use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
+use zeroize::Zeroize;
+
+pub const X25519_PUB_LEN: usize = 32;
+pub const X25519_PRIV_LEN: usize = 32;
+pub const MLKEM768_PUB_LEN: usize = 1184;
+pub const MLKEM768_PRIV_LEN: usize = 2400;
+pub const MLKEM768_SEED_LEN: usize = 64;
+pub const MLKEM768_CT_LEN: usize = 1088;
+
+pub const HYBRID_KEM_PUB_LEN: usize = X25519_PUB_LEN + MLKEM768_PUB_LEN; // 1216 B
+pub const HYBRID_KEM_PRIV_LEN: usize = X25519_PRIV_LEN + MLKEM768_PRIV_LEN; // 2432 B
+pub const HYBRID_KEM_SEED_PRIV_LEN: usize = X25519_PRIV_LEN + MLKEM768_SEED_LEN; // 96 B
+pub const HYBRID_KEM_CT_LEN: usize = X25519_PUB_LEN + MLKEM768_CT_LEN; // 1120 B
+
+pub const ED25519_PUB_LEN: usize = 32;
+pub const ED25519_PRIV_LEN: usize = 32;
+pub const ED25519_SIG_LEN: usize = 64;
+pub const MLDSA65_PUB_LEN: usize = 1952;
+pub const MLDSA65_PRIV_LEN: usize = 4032;
+pub const MLDSA65_SEED_LEN: usize = 32;
+pub const MLDSA65_SIG_LEN: usize = 3309;
+
+pub const HYBRID_SIG_PUB_LEN: usize = ED25519_PUB_LEN + MLDSA65_PUB_LEN; // 1984 B
+pub const HYBRID_SIG_PRIV_LEN: usize = ED25519_PRIV_LEN + MLDSA65_PRIV_LEN; // 4064 B
+pub const HYBRID_SIG_SEED_PRIV_LEN: usize = ED25519_PRIV_LEN + MLDSA65_SEED_LEN; // 64 B
+pub const HYBRID_SIG_LEN: usize = ED25519_SIG_LEN + MLDSA65_SIG_LEN; // 3373 B
+
+pub const AES256GCM_KEY_LEN: usize = 32;
+pub const AES256GCM_NONCE_LEN: usize = 12;
+pub const AES256GCM_TAG_LEN: usize = 16;
+
+pub const ARGON2_MEMORY_KIB: u32 = 65536;
+pub const ARGON2_TIME_COST: u32 = 3;
+pub const ARGON2_PARALLELISM: u32 = 4;
+pub const ARGON2_HASH_LEN: usize = 32;
+
+const KEM_HKDF_SALT: &[u8] = b"campfire-hybrid-kem-v1";
+const OBJ_KEY_INFO_PREFIX: &[u8] = b"campfire-obj-key-v1:";
+const MSG_AAD_PREFIX: &[u8] = b"campfire-msg-aad-v1|";
+const MSG_SIG_DOMAIN: &[u8] = b"campfire-msg-sig-v1|";
+const DEVICE_SELF_SIG_DOMAIN: &[u8] = b"campfire-device-sig-v1|";
+const CEK_ENVELOPE_AAD_PREFIX: &[u8] = b"campfire-cek-env-aad-v1|";
+const CEK_ENVELOPE_SIG_DOMAIN: &[u8] = b"campfire-cek-env-sig-v1|";
+const MEK_INFO_PREFIX: &[u8] = b"campfire-livekit-e2ee-v1|";
+const AUTH_SECRET_INFO: &[u8] = b"campfire-auth-v1";
+const VAULT_KEY_INFO: &[u8] = b"campfire-vault-v1";
+const RECOVERY_AUTH_INFO: &[u8] = b"campfire-recovery-auth-v1";
+const RECOVERY_VAULT_INFO: &[u8] = b"campfire-recovery-vault-v1";
+const DEVICE_LABEL_AAD_PREFIX: &[u8] = b"campfire-device-label-v1|";
+const FILE_AAD_PREFIX: &[u8] = b"campfire-file-v1|";
+const PREVIEW_AAD_PREFIX: &[u8] = b"campfire-file-preview-v1|";
+const P2P_SIG_DOMAIN: &[u8] = b"campfire-p2p-sig-v1|";
+const P2P_SIGNAL_INFO_PREFIX: &[u8] = b"campfire-p2p-signal-v1|";
+const P2P_SIGNAL_AAD_PREFIX: &[u8] = b"campfire-p2p-signal-v1|";
+const P2P_CHUNK_MAGIC: &[u8; 4] = b"CFP2";
+const P2P_CHUNK_AAD_PREFIX: &[u8] = b"campfire-p2p-chunk-v1|";
+const P2P_FLAG_DATA: u8 = 0;
+const P2P_FLAG_FINAL: u8 = 1;
+const P2P_CHUNK_HEADER_LEN: usize = 13;
+
+type HmacSha384 = Hmac<Sha384>;
+
+fn b64_enc(data: &[u8]) -> String {
+    B64.encode(data)
+}
+
+fn b64_dec(s: &str) -> Result<Vec<u8>, String> {
+    B64.decode(s.trim()).map_err(|e| format!("Invalid base64: {e}"))
+}
+
+pub fn random_bytes_vec(len: usize) -> Result<Vec<u8>, String> {
+    if len > 16 * 1024 * 1024 {
+        return Err("Requested random length exceeds safety cap".into());
+    }
+    let mut buf = vec![0u8; len];
+    getrandom::getrandom(&mut buf).map_err(|e| format!("OS RNG error: {e}"))?;
+    Ok(buf)
+}
+
+pub fn sha256_bytes(data: &[u8]) -> Vec<u8> {
+    sha2::Sha256::digest(data).to_vec()
+}
+
+pub fn sha384_bytes(data: &[u8]) -> Vec<u8> {
+    Sha384::digest(data).to_vec()
+}
+
+pub fn hkdf_sha384(ikm: &[u8], salt: &[u8], info: &[u8], len: usize) -> Result<Vec<u8>, String> {
+    if ikm.is_empty() {
+        return Err("HKDF IKM must be non-empty".into());
+    }
+    let salt_opt = if salt.is_empty() { None } else { Some(salt) };
+    let hk = Hkdf::<Sha384>::new(salt_opt, ikm);
+    let mut okm = vec![0u8; len];
+    hk.expand(info, &mut okm)
+        .map_err(|e| format!("HKDF-SHA384 expand failed: {e}"))?;
+    Ok(okm)
+}
+
+pub fn aead_encrypt(key: &[u8], nonce: &[u8], plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, String> {
+    if key.len() != AES256GCM_KEY_LEN {
+        return Err(format!("Invalid AES-256-GCM key length: {}", key.len()));
+    }
+    if nonce.len() != AES256GCM_NONCE_LEN {
+        return Err(format!("Invalid AES-256-GCM nonce length: {}", nonce.len()));
+    }
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| format!("AES-256-GCM init: {e}"))?;
+    let n = Nonce::from_slice(nonce);
+    cipher
+        .encrypt(n, Payload { msg: plaintext, aad })
+        .map_err(|_| "AES-256-GCM encrypt failed".into())
+}
+
+pub fn aead_decrypt(key: &[u8], nonce: &[u8], ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>, String> {
+    if key.len() != AES256GCM_KEY_LEN {
+        return Err(format!("Invalid AES-256-GCM key length: {}", key.len()));
+    }
+    if nonce.len() != AES256GCM_NONCE_LEN {
+        return Err(format!("Invalid AES-256-GCM nonce length: {}", nonce.len()));
+    }
+    if ciphertext.len() < AES256GCM_TAG_LEN {
+        return Err("AES-256-GCM ciphertext shorter than tag".into());
+    }
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| format!("AES-256-GCM init: {e}"))?;
+    let n = Nonce::from_slice(nonce);
+    cipher
+        .decrypt(n, Payload { msg: ciphertext, aad })
+        .map_err(|_| "AES-256-GCM authentication failed".into())
+}
+
+// ---------------------------------------------------------------------------
+// Hybrid KEM: X25519 + ML-KEM-768 -> HKDF-SHA384
+// ---------------------------------------------------------------------------
+
+fn parse_mlkem_priv(raw: &[u8]) -> Result<ml_kem_768::DecapsKey, String> {
+    if raw.len() == MLKEM768_PRIV_LEN {
+        let arr: [u8; MLKEM768_PRIV_LEN] = raw.try_into().map_err(|_| "bad mlkem priv len")?;
+        ml_kem_768::DecapsKey::try_from_bytes(arr)
+            .map_err(|e| format!("Invalid ML-KEM-768 private key: {e}"))
+    } else if raw.len() == MLKEM768_SEED_LEN {
+        let d: [u8; 32] = raw[..32].try_into().map_err(|_| "bad d seed")?;
+        let z: [u8; 32] = raw[32..64].try_into().map_err(|_| "bad z seed")?;
+        let (_, dk) = ml_kem_768::KG::keygen_from_seed(d, z);
+        Ok(dk)
+    } else {
+        Err(format!("Invalid ML-KEM-768 private key length: {}", raw.len()))
+    }
+}
+
+pub fn kem_keygen() -> Result<(Vec<u8>, Vec<u8>), String> {
+    let mut x_bytes = [0u8; 32];
+    getrandom::getrandom(&mut x_bytes).map_err(|e| e.to_string())?;
+    let x_priv = X25519Secret::from(x_bytes);
+    let x_pub = X25519Public::from(&x_priv);
+    let (ek, dk) = ml_kem_768::KG::try_keygen().map_err(|e| format!("ML-KEM keygen: {e}"))?;
+
+    let mut pub_out = Vec::with_capacity(HYBRID_KEM_PUB_LEN);
+    pub_out.extend_from_slice(x_pub.as_bytes());
+    pub_out.extend_from_slice(&ek.into_bytes());
+
+    let mut priv_out = Vec::with_capacity(HYBRID_KEM_PRIV_LEN);
+    priv_out.extend_from_slice(x_priv.as_bytes());
+    priv_out.extend_from_slice(&dk.into_bytes());
+    x_bytes.zeroize();
+    Ok((pub_out, priv_out))
+}
+
+pub fn kem_public_from_private(priv_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if priv_bytes.len() != HYBRID_KEM_PRIV_LEN && priv_bytes.len() != HYBRID_KEM_SEED_PRIV_LEN {
+        return Err(format!("Invalid hybrid KEM private key length: {}", priv_bytes.len()));
+    }
+    let x_arr: [u8; 32] = priv_bytes[..32].try_into().map_err(|_| "bad x25519 priv")?;
+    let x_priv = X25519Secret::from(x_arr);
+    let x_pub = X25519Public::from(&x_priv);
+
+    let ml_pub: [u8; MLKEM768_PUB_LEN] = if priv_bytes.len() == HYBRID_KEM_PRIV_LEN {
+        // FIPS 203 decapsulation key layout: dk_pke (1152 B) || ek_pke (1184 B) || H(ek) (32 B) || z (32 B)
+        priv_bytes[32 + 1152..32 + 1152 + MLKEM768_PUB_LEN]
+            .try_into()
+            .map_err(|_| "bad mlkem embedded ek")?
+    } else {
+        let d: [u8; 32] = priv_bytes[32..64].try_into().map_err(|_| "bad d seed")?;
+        let z: [u8; 32] = priv_bytes[64..96].try_into().map_err(|_| "bad z seed")?;
+        let (ek, _) = ml_kem_768::KG::keygen_from_seed(d, z);
+        ek.into_bytes()
+    };
+
+    let mut out = Vec::with_capacity(HYBRID_KEM_PUB_LEN);
+    out.extend_from_slice(x_pub.as_bytes());
+    out.extend_from_slice(&ml_pub);
+    Ok(out)
+}
+
+fn combine_kem_secrets(
+    x_ss: &[u8; 32],
+    ml_ss: &[u8; 32],
+    kem_ct: &[u8],
+    recipient_pub: &[u8],
+) -> Result<Vec<u8>, String> {
+    if bool::from(x_ss.ct_eq(&[0u8; 32])) {
+        return Err("Rejected all-zero X25519 shared secret (RFC 7748 Section 6.1)".into());
+    }
+    let mut ikm = Vec::with_capacity(64);
+    ikm.extend_from_slice(x_ss);
+    ikm.extend_from_slice(ml_ss);
+
+    let mut info = Vec::with_capacity(kem_ct.len() + recipient_pub.len());
+    info.extend_from_slice(kem_ct);
+    info.extend_from_slice(recipient_pub);
+
+    let out = hkdf_sha384(&ikm, KEM_HKDF_SALT, &info, 32);
+    ikm.zeroize();
+    out
+}
+
+pub fn kem_encapsulate(recipient_pub: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
+    if recipient_pub.len() != HYBRID_KEM_PUB_LEN {
+        return Err(format!("Invalid hybrid KEM public key length: {}", recipient_pub.len()));
+    }
+    let x_recip_arr: [u8; 32] = recipient_pub[..32].try_into().map_err(|_| "bad x25519 pub")?;
+    let x_recip = X25519Public::from(x_recip_arr);
+    let ml_pub_arr: [u8; MLKEM768_PUB_LEN] = recipient_pub[32..].try_into().map_err(|_| "bad mlkem pub")?;
+    let ek = ml_kem_768::EncapsKey::try_from_bytes(ml_pub_arr)
+        .map_err(|e| format!("Invalid ML-KEM-768 public key: {e}"))?;
+
+    let mut eph_bytes = [0u8; 32];
+    getrandom::getrandom(&mut eph_bytes).map_err(|e| e.to_string())?;
+    let eph_priv = X25519Secret::from(eph_bytes);
+    let eph_pub = X25519Public::from(&eph_priv);
+    let x_ss = eph_priv.diffie_hellman(&x_recip);
+    eph_bytes.zeroize();
+
+    let (ml_ss, ml_ct) = ek.try_encaps().map_err(|e| format!("ML-KEM encaps failed: {e}"))?;
+    let ml_ct_bytes = ml_ct.into_bytes();
+    let ml_ss_bytes = ml_ss.into_bytes();
+
+    let mut ct_out = Vec::with_capacity(HYBRID_KEM_CT_LEN);
+    ct_out.extend_from_slice(eph_pub.as_bytes());
+    ct_out.extend_from_slice(&ml_ct_bytes);
+
+    let shared = combine_kem_secrets(
+        x_ss.as_bytes(),
+        &ml_ss_bytes,
+        &ct_out,
+        recipient_pub,
+    )?;
+
+    Ok((ct_out, shared))
+}
+
+pub fn kem_decapsulate(recipient_priv: &[u8], kem_ct: &[u8]) -> Result<Vec<u8>, String> {
+    if recipient_priv.len() != HYBRID_KEM_PRIV_LEN && recipient_priv.len() != HYBRID_KEM_SEED_PRIV_LEN {
+        return Err(format!("Invalid hybrid KEM private key length: {}", recipient_priv.len()));
+    }
+    if kem_ct.len() != HYBRID_KEM_CT_LEN {
+        return Err(format!("Invalid hybrid KEM ciphertext length: {}", kem_ct.len()));
+    }
+    let recipient_pub = kem_public_from_private(recipient_priv)?;
+    let x_arr: [u8; 32] = recipient_priv[..32].try_into().map_err(|_| "bad x25519 priv")?;
+    let x_priv = X25519Secret::from(x_arr);
+    let x_eph_arr: [u8; 32] = kem_ct[..32].try_into().map_err(|_| "bad x25519 eph")?;
+    let x_eph = X25519Public::from(x_eph_arr);
+    let x_ss = x_priv.diffie_hellman(&x_eph);
+
+    let dk = parse_mlkem_priv(&recipient_priv[32..])?;
+    let ml_ct_arr: [u8; MLKEM768_CT_LEN] = kem_ct[32..].try_into().map_err(|_| "bad mlkem ct")?;
+    let ml_ct = ml_kem_768::CipherText::try_from_bytes(ml_ct_arr)
+        .map_err(|e| format!("Invalid ML-KEM-768 ciphertext: {e}"))?;
+    let ml_ss = dk.try_decaps(&ml_ct).map_err(|e| format!("ML-KEM decaps failed: {e}"))?;
+    let ml_ss_bytes = ml_ss.into_bytes();
+
+    combine_kem_secrets(
+        x_ss.as_bytes(),
+        &ml_ss_bytes,
+        kem_ct,
+        &recipient_pub,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Hybrid Signatures: Ed25519 + ML-DSA-65 (pure mode, empty context)
+// ---------------------------------------------------------------------------
+
+fn parse_mldsa_priv(raw: &[u8]) -> Result<ml_dsa_65::PrivateKey, String> {
+    if raw.len() == MLDSA65_PRIV_LEN {
+        let arr: [u8; MLDSA65_PRIV_LEN] = raw.try_into().map_err(|_| "bad mldsa priv len")?;
+        ml_dsa_65::PrivateKey::try_from_bytes(arr)
+            .map_err(|e| format!("Invalid ML-DSA-65 private key: {e}"))
+    } else if raw.len() == MLDSA65_SEED_LEN {
+        let xi: [u8; 32] = raw.try_into().map_err(|_| "bad xi seed")?;
+        let (_, sk) = ml_dsa_65::KG::keygen_from_seed(&xi);
+        Ok(sk)
+    } else {
+        Err(format!("Invalid ML-DSA-65 private key length: {}", raw.len()))
+    }
+}
+
+pub fn sig_keygen() -> Result<(Vec<u8>, Vec<u8>), String> {
+    let mut ed_bytes = [0u8; 32];
+    getrandom::getrandom(&mut ed_bytes).map_err(|e| e.to_string())?;
+    let ed_priv = SigningKey::from_bytes(&ed_bytes);
+    let ed_pub = ed_priv.verifying_key();
+    let (ml_pub, ml_priv) = ml_dsa_65::KG::try_keygen().map_err(|e| format!("ML-DSA keygen: {e}"))?;
+
+    let mut pub_out = Vec::with_capacity(HYBRID_SIG_PUB_LEN);
+    pub_out.extend_from_slice(ed_pub.as_bytes());
+    pub_out.extend_from_slice(&ml_pub.into_bytes());
+
+    let mut priv_out = Vec::with_capacity(HYBRID_SIG_PRIV_LEN);
+    priv_out.extend_from_slice(ed_priv.as_bytes());
+    priv_out.extend_from_slice(&ml_priv.into_bytes());
+    ed_bytes.zeroize();
+    Ok((pub_out, priv_out))
+}
+
+pub fn sig_public_from_private(priv_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if priv_bytes.len() != HYBRID_SIG_PRIV_LEN && priv_bytes.len() != HYBRID_SIG_SEED_PRIV_LEN {
+        return Err(format!("Invalid hybrid sig private key length: {}", priv_bytes.len()));
+    }
+    let ed_arr: [u8; 32] = priv_bytes[..32].try_into().map_err(|_| "bad ed25519 priv")?;
+    let ed_priv = SigningKey::from_bytes(&ed_arr);
+    let ed_pub = ed_priv.verifying_key();
+    let ml_priv = parse_mldsa_priv(&priv_bytes[32..])?;
+    let ml_pub = ml_priv.get_public_key();
+
+    let mut out = Vec::with_capacity(HYBRID_SIG_PUB_LEN);
+    out.extend_from_slice(ed_pub.as_bytes());
+    out.extend_from_slice(&ml_pub.into_bytes());
+    Ok(out)
+}
+
+pub fn hybrid_sign(priv_bytes: &[u8], domain: &[u8], message: &[u8]) -> Result<Vec<u8>, String> {
+    if priv_bytes.len() != HYBRID_SIG_PRIV_LEN && priv_bytes.len() != HYBRID_SIG_SEED_PRIV_LEN {
+        return Err(format!("Invalid hybrid sig private key length: {}", priv_bytes.len()));
+    }
+    let mut framed = Vec::with_capacity(domain.len() + message.len());
+    framed.extend_from_slice(domain);
+    framed.extend_from_slice(message);
+
+    let ed_arr: [u8; 32] = priv_bytes[..32].try_into().map_err(|_| "bad ed25519 priv")?;
+    let ed_priv = SigningKey::from_bytes(&ed_arr);
+    let ed_sig = ed_priv.sign(&framed);
+
+    let ml_priv = parse_mldsa_priv(&priv_bytes[32..])?;
+    let ml_sig = ml_priv
+        .try_sign(&framed, &[])
+        .map_err(|e| format!("ML-DSA-65 sign failed: {e}"))?;
+
+    let mut out = Vec::with_capacity(HYBRID_SIG_LEN);
+    out.extend_from_slice(&ed_sig.to_bytes());
+    out.extend_from_slice(&ml_sig);
+    Ok(out)
+}
+
+pub fn hybrid_verify(pub_bytes: &[u8], domain: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    if pub_bytes.len() != HYBRID_SIG_PUB_LEN || signature.len() != HYBRID_SIG_LEN {
+        return false;
+    }
+    let mut framed = Vec::with_capacity(domain.len() + message.len());
+    framed.extend_from_slice(domain);
+    framed.extend_from_slice(message);
+
+    let Ok(ed_pub_arr): Result<[u8; 32], _> = pub_bytes[..32].try_into() else { return false };
+    let Ok(ed_vk) = VerifyingKey::from_bytes(&ed_pub_arr) else { return false };
+    let Ok(ed_sig_arr): Result<[u8; 64], _> = signature[..64].try_into() else { return false };
+    let ed_sig = EdSignature::from_bytes(&ed_sig_arr);
+    if ed_vk.verify(&framed, &ed_sig).is_err() {
+        return false;
+    }
+
+    let Ok(ml_pub_arr): Result<[u8; MLDSA65_PUB_LEN], _> = pub_bytes[32..].try_into() else { return false };
+    let Ok(ml_vk) = ml_dsa_65::PublicKey::try_from_bytes(ml_pub_arr) else { return false };
+    let Ok(ml_sig_arr): Result<[u8; MLDSA65_SIG_LEN], _> = signature[64..].try_into() else { return false };
+    ml_vk.verify(&framed, &ml_sig_arr, &[])
+}
+
+// ---------------------------------------------------------------------------
+// KDFs, AAD Builders, Envelopes, Vaults, Attachments & P2P Chunks
+// ---------------------------------------------------------------------------
+
+fn argon2_derive(
+    secret: &[u8],
+    salt: &[u8],
+    memory_kib: u32,
+    time_cost: u32,
+    parallelism: u32,
+) -> Result<[u8; 32], String> {
+    if !(65536..=1_048_576).contains(&memory_kib)
+        || !(3..=20).contains(&time_cost)
+        || !(1..=16).contains(&parallelism)
+    {
+        return Err("Argon2id parameters out of safe bounds".into());
+    }
+    let params = Params::new(memory_kib, time_cost, parallelism, Some(ARGON2_HASH_LEN))
+        .map_err(|e| format!("Argon2id params error: {e}"))?;
+    let a2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut out = [0u8; 32];
+    a2.hash_password_into(secret, salt, &mut out)
+        .map_err(|e| format!("Argon2id failed: {e}"))?;
+    Ok(out)
+}
+
+fn check_no_pipe(s: &str, name: &str) -> Result<String, String> {
+    if s.contains('|') {
+        return Err(format!("Field '{name}' must not contain '|'"));
+    }
+    Ok(s.to_string())
+}
+
+pub fn build_device_self_sig_msg(device_id: &str, ik_sig_pub: &[u8], dk_kem_pub: &[u8]) -> Result<Vec<u8>, String> {
+    let did = check_no_pipe(&device_id.trim().to_lowercase(), "device_id")?;
+    let mut out = Vec::with_capacity(did.len() + 2 + ik_sig_pub.len() + dk_kem_pub.len());
+    out.extend_from_slice(did.as_bytes());
+    out.push(b'|');
+    out.extend_from_slice(ik_sig_pub);
+    out.push(b'|');
+    out.extend_from_slice(dk_kem_pub);
+    Ok(out)
+}
+
+pub fn build_message_aad(channel_id: &str, obj_uuid: &str, author_id: &str, epoch: u64, reply_to_id: Option<&str>) -> Result<Vec<u8>, String> {
+    let cid = check_no_pipe(&channel_id.to_lowercase(), "channel_id")?;
+    let oid = check_no_pipe(&obj_uuid.to_lowercase(), "obj_uuid")?;
+    let aid = check_no_pipe(&author_id.to_lowercase(), "author_id")?;
+    let rep = check_no_pipe(&reply_to_id.unwrap_or("").to_lowercase(), "reply_to_id")?;
+    let mut out = Vec::from(MSG_AAD_PREFIX);
+    out.extend_from_slice(format!("{cid}|{oid}|{aid}|{epoch}|{rep}").as_bytes());
+    Ok(out)
+}
+
+pub fn derive_obj_key(cek: &[u8], nonce: &[u8], obj_uuid: &str) -> Result<Vec<u8>, String> {
+    if obj_uuid.is_empty() {
+        return Err("obj_uuid must be non-empty".into());
+    }
+    let mut info = Vec::from(OBJ_KEY_INFO_PREFIX);
+    info.extend_from_slice(obj_uuid.as_bytes());
+    hkdf_sha384(cek, nonce, &info, 32)
+}
+
+pub fn build_cek_env_aad(channel_id: &str, epoch: u64, sender_device_id: &str, recipient_device_id: &str) -> Result<Vec<u8>, String> {
+    let cid = check_no_pipe(&channel_id.to_lowercase(), "channel_id")?;
+    let sdev = check_no_pipe(&sender_device_id.to_lowercase(), "sender_device_id")?;
+    let rdev = check_no_pipe(&recipient_device_id.to_lowercase(), "recipient_device_id")?;
+    let mut out = Vec::from(CEK_ENVELOPE_AAD_PREFIX);
+    out.extend_from_slice(format!("{cid}|{epoch}|{sdev}|{rdev}").as_bytes());
+    Ok(out)
+}
+
+pub fn derive_mek(cek: &[u8], channel_id: &str, epoch: u64) -> Result<Vec<u8>, String> {
+    let cid = check_no_pipe(&channel_id.to_lowercase(), "channel_id")?;
+    let mut info = Vec::from(MEK_INFO_PREFIX);
+    info.extend_from_slice(format!("{cid}|{epoch}").as_bytes());
+    hkdf_sha384(cek, &[], &info, 32)
+}
+
+pub fn build_device_label_aad(device_id: &str) -> Result<Vec<u8>, String> {
+    let did = check_no_pipe(&device_id.trim().to_lowercase(), "device_id")?;
+    let mut out = Vec::from(DEVICE_LABEL_AAD_PREFIX);
+    out.extend_from_slice(did.as_bytes());
+    Ok(out)
+}
+
+pub fn build_attachment_aad(channel_id: &str, attachment_id: &str, is_preview: bool) -> Result<Vec<u8>, String> {
+    let cid = check_no_pipe(&channel_id.to_lowercase(), "channel_id")?;
+    let aid = check_no_pipe(&attachment_id.to_lowercase(), "attachment_id")?;
+    let prefix = if is_preview { PREVIEW_AAD_PREFIX } else { FILE_AAD_PREFIX };
+    let mut out = Vec::from(prefix);
+    out.extend_from_slice(format!("{cid}|{aid}").as_bytes());
+    Ok(out)
+}
+
+pub fn build_p2p_signal_aad(dm_id: &str, transfer_id: &str, sender_user_id: &str, epoch: u64) -> Result<Vec<u8>, String> {
+    let did = check_no_pipe(&dm_id.to_lowercase(), "dm_id")?;
+    let tid = check_no_pipe(&transfer_id.to_lowercase(), "transfer_id")?;
+    let suid = check_no_pipe(&sender_user_id.to_lowercase(), "sender_user_id")?;
+    let mut out = Vec::from(P2P_SIGNAL_AAD_PREFIX);
+    out.extend_from_slice(format!("{did}|{tid}|{suid}|{epoch}").as_bytes());
+    Ok(out)
+}
+
+pub fn derive_p2p_signal_key(cek: &[u8], dm_id: &str, epoch: u64) -> Result<Vec<u8>, String> {
+    let did = check_no_pipe(&dm_id.to_lowercase(), "dm_id")?;
+    let mut info = Vec::from(P2P_SIGNAL_INFO_PREFIX);
+    info.extend_from_slice(format!("{did}|{epoch}").as_bytes());
+    hkdf_sha384(cek, &[], &info, 32)
+}
+
+pub fn build_p2p_chunk_aad(transfer_id: &str, flags: u8, chunk_index: u64) -> Result<Vec<u8>, String> {
+    if flags != P2P_FLAG_DATA && flags != P2P_FLAG_FINAL {
+        return Err(format!("Invalid P2P chunk flags: {flags}"));
+    }
+    let tid = check_no_pipe(&transfer_id.to_lowercase(), "transfer_id")?;
+    let mut out = Vec::from(P2P_CHUNK_AAD_PREFIX);
+    out.extend_from_slice(format!("{tid}|{flags}|{chunk_index}").as_bytes());
+    Ok(out)
+}
+
+pub fn encode_p2p_chunk(transfer_id: &str, file_key: &[u8], chunk_index: u64, plaintext: &[u8], is_final: bool, nonce_opt: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    let flags = if is_final { P2P_FLAG_FINAL } else { P2P_FLAG_DATA };
+    let nonce_vec = match nonce_opt {
+        Some(n) => n.to_vec(),
+        None => random_bytes_vec(AES256GCM_NONCE_LEN)?,
+    };
+    let aad = build_p2p_chunk_aad(transfer_id, flags, chunk_index)?;
+    let ct = aead_encrypt(file_key, &nonce_vec, plaintext, &aad)?;
+    let mut frame = Vec::with_capacity(P2P_CHUNK_HEADER_LEN + nonce_vec.len() + ct.len());
+    frame.extend_from_slice(P2P_CHUNK_MAGIC);
+    frame.push(flags);
+    frame.extend_from_slice(&chunk_index.to_be_bytes());
+    frame.extend_from_slice(&nonce_vec);
+    frame.extend_from_slice(&ct);
+    Ok(frame)
+}
+
+pub fn decode_p2p_chunk(transfer_id: &str, file_key: &[u8], expected_index: u64, frame: &[u8]) -> Result<(Vec<u8>, bool), String> {
+    if frame.len() < P2P_CHUNK_HEADER_LEN + AES256GCM_NONCE_LEN + AES256GCM_TAG_LEN {
+        return Err("CFP2 chunk frame truncated".into());
+    }
+    if &frame[0..4] != P2P_CHUNK_MAGIC {
+        return Err("Invalid CFP2 magic".into());
+    }
+    let flags = frame[4];
+    if flags != P2P_FLAG_DATA && flags != P2P_FLAG_FINAL {
+        return Err(format!("Invalid CFP2 flags: {flags}"));
+    }
+    let idx = u64::from_be_bytes(frame[5..13].try_into().map_err(|_| "bad chunk idx")?);
+    if idx != expected_index {
+        return Err(format!("Out-of-order CFP2 chunk index: expected {expected_index}, got {idx}"));
+    }
+    let nonce = &frame[13..25];
+    let ct = &frame[25..];
+    let aad = build_p2p_chunk_aad(transfer_id, flags, idx)?;
+    let pt = aead_decrypt(file_key, nonce, ct, &aad)?;
+    Ok((pt, flags == P2P_FLAG_FINAL))
+}
+
+#[allow(dead_code)]
+pub fn hmac_sha384_bytes(key: &[u8], msg: &[u8]) -> Vec<u8> {
+    let mut mac = <HmacSha384 as Mac>::new_from_slice(key).expect("HMAC key");
+    mac.update(msg);
+    mac.finalize().into_bytes().to_vec()
+}
+
+// ---------------------------------------------------------------------------
+// Tauri IPC Commands (Base64 Wire DTOs)
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+pub struct KeypairDto {
+    pub public_key_b64: String,
+    pub private_key_b64: String,
+}
+
+#[derive(Serialize)]
+pub struct KemEncapDto {
+    pub ciphertext_b64: String,
+    pub shared_secret_b64: String,
+}
+
+#[derive(Serialize)]
+pub struct DerivedKeysDto {
+    pub master_b64: String,
+    pub primary_secret_b64: String,
+    pub vault_key_b64: String,
+}
+
+#[derive(Serialize)]
+pub struct EncryptedMsgDto {
+    pub nonce_b64: String,
+    pub ciphertext_b64: String,
+    pub aad_b64: String,
+}
+
+#[derive(Serialize)]
+pub struct WrappedCekDto {
+    pub kem_ciphertext_b64: String,
+    pub wrapped_cek_b64: String,
+    pub sender_sig_b64: String,
+    pub aad_b64: String,
+}
+
+#[derive(Serialize)]
+pub struct EncryptedAttachmentDto {
+    pub file_key_b64: String,
+    pub nonce_b64: String,
+    pub ciphertext_b64: String,
+    pub sha384_hex: String,
+}
+
+#[derive(Serialize)]
+pub struct EncryptedP2pSignalDto {
+    pub nonce_b64: String,
+    pub ciphertext_b64: String,
+    pub sender_sig_b64: String,
+    pub aad_b64: String,
+}
+
+#[derive(Serialize)]
+pub struct DecodedChunkDto {
+    pub plaintext_b64: String,
+    pub is_final: bool,
+}
+
+#[derive(Deserialize)]
+pub struct KdfParamsDto {
+    pub memory_kib: Option<u32>,
+    pub time_cost: Option<u32>,
+    pub parallelism: Option<u32>,
+}
+
+#[tauri::command]
+pub fn pqc_random_bytes(length: usize) -> Result<String, String> {
+    Ok(b64_enc(&random_bytes_vec(length)?))
+}
+
+#[tauri::command]
+pub fn pqc_sha256(data_b64: String) -> Result<String, String> {
+    Ok(b64_enc(&sha256_bytes(&b64_dec(&data_b64)?)))
+}
+
+#[tauri::command]
+pub fn pqc_sha384(data_b64: String) -> Result<String, String> {
+    Ok(b64_enc(&sha384_bytes(&b64_dec(&data_b64)?)))
+}
+
+#[tauri::command]
+pub fn pqc_aead_encrypt(key_b64: String, nonce_b64: String, plaintext_b64: String, aad_b64: String) -> Result<String, String> {
+    let ct = aead_encrypt(&b64_dec(&key_b64)?, &b64_dec(&nonce_b64)?, &b64_dec(&plaintext_b64)?, &b64_dec(&aad_b64)?)?;
+    Ok(b64_enc(&ct))
+}
+
+#[tauri::command]
+pub fn pqc_aead_decrypt(key_b64: String, nonce_b64: String, ciphertext_b64: String, aad_b64: String) -> Result<String, String> {
+    let pt = aead_decrypt(&b64_dec(&key_b64)?, &b64_dec(&nonce_b64)?, &b64_dec(&ciphertext_b64)?, &b64_dec(&aad_b64)?)?;
+    Ok(b64_enc(&pt))
+}
+
+#[tauri::command]
+pub fn pqc_sig_keygen() -> Result<KeypairDto, String> {
+    let (p, mut s) = sig_keygen()?;
+    let dto = KeypairDto { public_key_b64: b64_enc(&p), private_key_b64: b64_enc(&s) };
+    s.zeroize();
+    Ok(dto)
+}
+
+#[tauri::command]
+pub fn pqc_sig_public_from_private(priv_b64: String) -> Result<String, String> {
+    let mut s = b64_dec(&priv_b64)?;
+    let p = sig_public_from_private(&s)?;
+    s.zeroize();
+    Ok(b64_enc(&p))
+}
+
+#[tauri::command]
+pub fn pqc_kem_keygen() -> Result<KeypairDto, String> {
+    let (p, mut s) = kem_keygen()?;
+    let dto = KeypairDto { public_key_b64: b64_enc(&p), private_key_b64: b64_enc(&s) };
+    s.zeroize();
+    Ok(dto)
+}
+
+#[tauri::command]
+pub fn pqc_kem_public_from_private(priv_b64: String) -> Result<String, String> {
+    let mut s = b64_dec(&priv_b64)?;
+    let p = kem_public_from_private(&s)?;
+    s.zeroize();
+    Ok(b64_enc(&p))
+}
+
+#[tauri::command]
+pub fn pqc_kem_encapsulate(pub_b64: String) -> Result<KemEncapDto, String> {
+    let (ct, mut ss) = kem_encapsulate(&b64_dec(&pub_b64)?)?;
+    let dto = KemEncapDto { ciphertext_b64: b64_enc(&ct), shared_secret_b64: b64_enc(&ss) };
+    ss.zeroize();
+    Ok(dto)
+}
+
+#[tauri::command]
+pub fn pqc_kem_decapsulate(priv_b64: String, ct_b64: String) -> Result<String, String> {
+    let mut s = b64_dec(&priv_b64)?;
+    let mut ss = kem_decapsulate(&s, &b64_dec(&ct_b64)?)?;
+    let res = b64_enc(&ss);
+    s.zeroize();
+    ss.zeroize();
+    Ok(res)
+}
+
+#[tauri::command]
+pub fn pqc_hybrid_sign(priv_b64: String, domain_b64: String, message_b64: String) -> Result<String, String> {
+    let mut s = b64_dec(&priv_b64)?;
+    let sig = hybrid_sign(&s, &b64_dec(&domain_b64)?, &b64_dec(&message_b64)?)?;
+    s.zeroize();
+    Ok(b64_enc(&sig))
+}
+
+#[tauri::command]
+pub fn pqc_hybrid_verify(pub_b64: String, domain_b64: String, message_b64: String, sig_b64: String) -> Result<bool, String> {
+    Ok(hybrid_verify(&b64_dec(&pub_b64)?, &b64_dec(&domain_b64)?, &b64_dec(&message_b64)?, &b64_dec(&sig_b64)?))
+}
+
+#[tauri::command]
+pub async fn pqc_derive_password_keys(password_b64: String, salt_b64: String, params: Option<KdfParamsDto>) -> Result<DerivedKeysDto, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut pw = b64_dec(&password_b64)?;
+        let salt = b64_dec(&salt_b64)?;
+        let m = params.as_ref().and_then(|p| p.memory_kib).unwrap_or(ARGON2_MEMORY_KIB);
+        let t = params.as_ref().and_then(|p| p.time_cost).unwrap_or(ARGON2_TIME_COST);
+        let p = params.as_ref().and_then(|p| p.parallelism).unwrap_or(ARGON2_PARALLELISM);
+        let mut master = argon2_derive(&pw, &salt, m, t, p)?;
+        pw.zeroize();
+        let mut auth = hkdf_sha384(&master, &[], AUTH_SECRET_INFO, 32)?;
+        let mut vault = hkdf_sha384(&master, &[], VAULT_KEY_INFO, 32)?;
+        let dto = DerivedKeysDto {
+            master_b64: b64_enc(&master),
+            primary_secret_b64: b64_enc(&auth),
+            vault_key_b64: b64_enc(&vault),
+        };
+        master.zeroize();
+        auth.zeroize();
+        vault.zeroize();
+        Ok(dto)
+    })
+    .await
+    .map_err(|e| format!("KDF task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn pqc_derive_recovery_keys(recovery_b64: String, salt_b64: String, params: Option<KdfParamsDto>) -> Result<DerivedKeysDto, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut rk = b64_dec(&recovery_b64)?;
+        let salt = b64_dec(&salt_b64)?;
+        let m = params.as_ref().and_then(|p| p.memory_kib).unwrap_or(ARGON2_MEMORY_KIB);
+        let t = params.as_ref().and_then(|p| p.time_cost).unwrap_or(ARGON2_TIME_COST);
+        let p = params.as_ref().and_then(|p| p.parallelism).unwrap_or(ARGON2_PARALLELISM);
+        let mut master = argon2_derive(&rk, &salt, m, t, p)?;
+        rk.zeroize();
+        let mut auth = hkdf_sha384(&master, &[], RECOVERY_AUTH_INFO, 32)?;
+        let mut vault = hkdf_sha384(&master, &[], RECOVERY_VAULT_INFO, 32)?;
+        let dto = DerivedKeysDto {
+            master_b64: b64_enc(&master),
+            primary_secret_b64: b64_enc(&auth),
+            vault_key_b64: b64_enc(&vault),
+        };
+        master.zeroize();
+        auth.zeroize();
+        vault.zeroize();
+        Ok(dto)
+    })
+    .await
+    .map_err(|e| format!("Recovery KDF task failed: {e}"))?
+}
+
+#[tauri::command]
+pub fn pqc_sign_device_self_sig(ik_sig_priv_b64: String, device_id: String, ik_sig_pub_b64: String, dk_kem_pub_b64: String) -> Result<String, String> {
+    let mut s = b64_dec(&ik_sig_priv_b64)?;
+    let msg = build_device_self_sig_msg(&device_id, &b64_dec(&ik_sig_pub_b64)?, &b64_dec(&dk_kem_pub_b64)?)?;
+    let sig = hybrid_sign(&s, DEVICE_SELF_SIG_DOMAIN, &msg)?;
+    s.zeroize();
+    Ok(b64_enc(&sig))
+}
+
+#[tauri::command]
+pub fn pqc_verify_device_self_sig(ik_sig_pub_b64: String, device_id: String, dk_kem_pub_b64: String, sig_b64: String) -> Result<bool, String> {
+    let pub_b = b64_dec(&ik_sig_pub_b64)?;
+    let msg = build_device_self_sig_msg(&device_id, &pub_b, &b64_dec(&dk_kem_pub_b64)?)?;
+    Ok(hybrid_verify(&pub_b, DEVICE_SELF_SIG_DOMAIN, &msg, &b64_dec(&sig_b64)?))
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn pqc_wrap_cek_envelope(
+    channel_id: String,
+    epoch: u64,
+    sender_device_id: String,
+    sender_ik_sig_priv_b64: String,
+    recipient_device_id: String,
+    recipient_dk_kem_pub_b64: String,
+    cek_b64: String,
+) -> Result<WrappedCekDto, String> {
+    let mut sender_priv = b64_dec(&sender_ik_sig_priv_b64)?;
+    let mut cek = b64_dec(&cek_b64)?;
+    let (kem_ct, mut ss) = kem_encapsulate(&b64_dec(&recipient_dk_kem_pub_b64)?)?;
+    let aad = build_cek_env_aad(&channel_id, epoch, &sender_device_id, &recipient_device_id)?;
+    let nonce = random_bytes_vec(AES256GCM_NONCE_LEN)?;
+    let ct = aead_encrypt(&ss, &nonce, &cek, &aad)?;
+    let mut wrapped = Vec::with_capacity(nonce.len() + ct.len());
+    wrapped.extend_from_slice(&nonce);
+    wrapped.extend_from_slice(&ct);
+
+    let mut sig_msg = Vec::with_capacity(aad.len() + kem_ct.len() + wrapped.len());
+    sig_msg.extend_from_slice(&aad);
+    sig_msg.extend_from_slice(&kem_ct);
+    sig_msg.extend_from_slice(&wrapped);
+    let sig = hybrid_sign(&sender_priv, CEK_ENVELOPE_SIG_DOMAIN, &sig_msg)?;
+
+    sender_priv.zeroize();
+    cek.zeroize();
+    ss.zeroize();
+    Ok(WrappedCekDto {
+        kem_ciphertext_b64: b64_enc(&kem_ct),
+        wrapped_cek_b64: b64_enc(&wrapped),
+        sender_sig_b64: b64_enc(&sig),
+        aad_b64: b64_enc(&aad),
+    })
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn pqc_unwrap_cek_envelope(
+    channel_id: String,
+    epoch: u64,
+    sender_device_id: String,
+    sender_ik_sig_pub_b64: String,
+    recipient_device_id: String,
+    recipient_dk_kem_priv_b64: String,
+    kem_ciphertext_b64: String,
+    wrapped_cek_b64: String,
+    sender_sig_b64: String,
+) -> Result<String, String> {
+    let aad = build_cek_env_aad(&channel_id, epoch, &sender_device_id, &recipient_device_id)?;
+    let kem_ct = b64_dec(&kem_ciphertext_b64)?;
+    let wrapped = b64_dec(&wrapped_cek_b64)?;
+    let sig = b64_dec(&sender_sig_b64)?;
+    let sender_pub = b64_dec(&sender_ik_sig_pub_b64)?;
+    if wrapped.len() < AES256GCM_NONCE_LEN + AES256GCM_TAG_LEN {
+        return Err("wrapped_cek truncated".into());
+    }
+    let mut sig_msg = Vec::with_capacity(aad.len() + kem_ct.len() + wrapped.len());
+    sig_msg.extend_from_slice(&aad);
+    sig_msg.extend_from_slice(&kem_ct);
+    sig_msg.extend_from_slice(&wrapped);
+    if !hybrid_verify(&sender_pub, CEK_ENVELOPE_SIG_DOMAIN, &sig_msg, &sig) {
+        return Err("Invalid Hybrid PQ signature on CEK envelope".into());
+    }
+    let mut recip_priv = b64_dec(&recipient_dk_kem_priv_b64)?;
+    let mut ss = kem_decapsulate(&recip_priv, &kem_ct)?;
+    let mut cek = aead_decrypt(&ss, &wrapped[..AES256GCM_NONCE_LEN], &wrapped[AES256GCM_NONCE_LEN..], &aad)?;
+    let out = b64_enc(&cek);
+    recip_priv.zeroize();
+    ss.zeroize();
+    cek.zeroize();
+    Ok(out)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn pqc_encrypt_message(
+    cek_b64: String,
+    channel_id: String,
+    obj_uuid: String,
+    author_id: String,
+    epoch: u64,
+    plaintext_b64: String,
+    reply_to_id: Option<String>,
+    nonce_b64: Option<String>,
+) -> Result<EncryptedMsgDto, String> {
+    let cek = b64_dec(&cek_b64)?;
+    let nonce = match nonce_b64 {
+        Some(n) => b64_dec(&n)?,
+        None => random_bytes_vec(AES256GCM_NONCE_LEN)?,
+    };
+    let mut k_obj = derive_obj_key(&cek, &nonce, &obj_uuid)?;
+    let aad = build_message_aad(&channel_id, &obj_uuid, &author_id, epoch, reply_to_id.as_deref())?;
+    let ct = aead_encrypt(&k_obj, &nonce, &b64_dec(&plaintext_b64)?, &aad)?;
+    k_obj.zeroize();
+    Ok(EncryptedMsgDto { nonce_b64: b64_enc(&nonce), ciphertext_b64: b64_enc(&ct), aad_b64: b64_enc(&aad) })
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn pqc_decrypt_message(
+    cek_b64: String,
+    channel_id: String,
+    obj_uuid: String,
+    author_id: String,
+    epoch: u64,
+    nonce_b64: String,
+    ciphertext_b64: String,
+    reply_to_id: Option<String>,
+) -> Result<String, String> {
+    let cek = b64_dec(&cek_b64)?;
+    let nonce = b64_dec(&nonce_b64)?;
+    let mut k_obj = derive_obj_key(&cek, &nonce, &obj_uuid)?;
+    let aad = build_message_aad(&channel_id, &obj_uuid, &author_id, epoch, reply_to_id.as_deref())?;
+    let pt = aead_decrypt(&k_obj, &nonce, &b64_dec(&ciphertext_b64)?, &aad)?;
+    k_obj.zeroize();
+    Ok(b64_enc(&pt))
+}
+
+#[tauri::command]
+pub fn pqc_sign_message(ik_sig_priv_b64: String, aad_b64: String, nonce_b64: String, ciphertext_b64: String) -> Result<String, String> {
+    let mut s = b64_dec(&ik_sig_priv_b64)?;
+    let aad = b64_dec(&aad_b64)?;
+    let nonce = b64_dec(&nonce_b64)?;
+    let ct = b64_dec(&ciphertext_b64)?;
+    let mut framed = Vec::with_capacity(aad.len() + nonce.len() + ct.len());
+    framed.extend_from_slice(&aad);
+    framed.extend_from_slice(&nonce);
+    framed.extend_from_slice(&ct);
+    let sig = hybrid_sign(&s, MSG_SIG_DOMAIN, &framed)?;
+    s.zeroize();
+    Ok(b64_enc(&sig))
+}
+
+#[tauri::command]
+pub fn pqc_verify_message_signature(ik_sig_pub_b64: String, aad_b64: String, nonce_b64: String, ciphertext_b64: String, sig_b64: String) -> Result<bool, String> {
+    let aad = b64_dec(&aad_b64)?;
+    let nonce = b64_dec(&nonce_b64)?;
+    let ct = b64_dec(&ciphertext_b64)?;
+    let mut framed = Vec::with_capacity(aad.len() + nonce.len() + ct.len());
+    framed.extend_from_slice(&aad);
+    framed.extend_from_slice(&nonce);
+    framed.extend_from_slice(&ct);
+    Ok(hybrid_verify(&b64_dec(&ik_sig_pub_b64)?, MSG_SIG_DOMAIN, &framed, &b64_dec(&sig_b64)?))
+}
+
+#[tauri::command]
+pub fn pqc_derive_mek(cek_b64: String, channel_id: String, epoch: u64) -> Result<String, String> {
+    Ok(b64_enc(&derive_mek(&b64_dec(&cek_b64)?, &channel_id, epoch)?))
+}
+
+#[tauri::command]
+pub fn pqc_encrypt_attachment_blob(
+    plaintext_b64: String,
+    channel_id: String,
+    attachment_id: String,
+    is_preview: bool,
+    file_key_b64: Option<String>,
+    nonce_b64: Option<String>,
+) -> Result<EncryptedAttachmentDto, String> {
+    let mut fkey = match file_key_b64 {
+        Some(k) => b64_dec(&k)?,
+        None => random_bytes_vec(AES256GCM_KEY_LEN)?,
+    };
+    let nonce = match nonce_b64 {
+        Some(n) => b64_dec(&n)?,
+        None => random_bytes_vec(AES256GCM_NONCE_LEN)?,
+    };
+    let aad = build_attachment_aad(&channel_id, &attachment_id, is_preview)?;
+    let plaintext = b64_dec(&plaintext_b64)?;
+    let ct = aead_encrypt(&fkey, &nonce, &plaintext, &aad)?;
+    let sha_hex = hex::encode(sha384_bytes(&plaintext));
+    let dto = EncryptedAttachmentDto {
+        file_key_b64: b64_enc(&fkey),
+        nonce_b64: b64_enc(&nonce),
+        ciphertext_b64: b64_enc(&ct),
+        sha384_hex: sha_hex,
+    };
+    fkey.zeroize();
+    Ok(dto)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn pqc_decrypt_attachment_blob(
+    ciphertext_b64: String,
+    channel_id: String,
+    attachment_id: String,
+    file_key_b64: String,
+    nonce_b64: String,
+    is_preview: bool,
+    expected_sha384_hex: Option<String>,
+) -> Result<String, String> {
+    let ct = b64_dec(&ciphertext_b64)?;
+    let aad = build_attachment_aad(&channel_id, &attachment_id, is_preview)?;
+    let mut fkey = b64_dec(&file_key_b64)?;
+    let pt = aead_decrypt(&fkey, &b64_dec(&nonce_b64)?, &ct, &aad)?;
+    fkey.zeroize();
+    if let Some(exp) = expected_sha384_hex {
+        let got = hex::encode(sha384_bytes(&pt));
+        if !bool::from(got.as_bytes().ct_eq(exp.trim().to_lowercase().as_bytes())) {
+            return Err("Attachment SHA-384 integrity mismatch".into());
+        }
+    }
+    Ok(b64_enc(&pt))
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn pqc_encrypt_p2p_signal(
+    cek_b64: String,
+    dm_id: String,
+    transfer_id: String,
+    sender_user_id: String,
+    epoch: u64,
+    plaintext_b64: String,
+    sender_ik_sig_priv_b64: String,
+    nonce_b64: Option<String>,
+) -> Result<EncryptedP2pSignalDto, String> {
+    let cek = b64_dec(&cek_b64)?;
+    let mut sig_key = derive_p2p_signal_key(&cek, &dm_id, epoch)?;
+    let aad = build_p2p_signal_aad(&dm_id, &transfer_id, &sender_user_id, epoch)?;
+    let nonce = match nonce_b64 {
+        Some(n) => b64_dec(&n)?,
+        None => random_bytes_vec(AES256GCM_NONCE_LEN)?,
+    };
+    let ct = aead_encrypt(&sig_key, &nonce, &b64_dec(&plaintext_b64)?, &aad)?;
+    let mut framed = Vec::with_capacity(aad.len() + nonce.len() + ct.len());
+    framed.extend_from_slice(&aad);
+    framed.extend_from_slice(&nonce);
+    framed.extend_from_slice(&ct);
+    let mut sender_priv = b64_dec(&sender_ik_sig_priv_b64)?;
+    let sig = hybrid_sign(&sender_priv, P2P_SIG_DOMAIN, &framed)?;
+    sig_key.zeroize();
+    sender_priv.zeroize();
+    Ok(EncryptedP2pSignalDto {
+        nonce_b64: b64_enc(&nonce),
+        ciphertext_b64: b64_enc(&ct),
+        sender_sig_b64: b64_enc(&sig),
+        aad_b64: b64_enc(&aad),
+    })
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn pqc_decrypt_p2p_signal(
+    cek_b64: String,
+    dm_id: String,
+    transfer_id: String,
+    sender_user_id: String,
+    epoch: u64,
+    nonce_b64: String,
+    ciphertext_b64: String,
+    sender_sig_b64: String,
+    sender_ik_sig_pub_b64: String,
+) -> Result<String, String> {
+    let aad = build_p2p_signal_aad(&dm_id, &transfer_id, &sender_user_id, epoch)?;
+    let nonce = b64_dec(&nonce_b64)?;
+    let ct = b64_dec(&ciphertext_b64)?;
+    let sig = b64_dec(&sender_sig_b64)?;
+    let mut framed = Vec::with_capacity(aad.len() + nonce.len() + ct.len());
+    framed.extend_from_slice(&aad);
+    framed.extend_from_slice(&nonce);
+    framed.extend_from_slice(&ct);
+    if !hybrid_verify(&b64_dec(&sender_ik_sig_pub_b64)?, P2P_SIG_DOMAIN, &framed, &sig) {
+        return Err("Invalid Hybrid PQ signature on P2P signal".into());
+    }
+    let cek = b64_dec(&cek_b64)?;
+    let mut sig_key = derive_p2p_signal_key(&cek, &dm_id, epoch)?;
+    let pt = aead_decrypt(&sig_key, &nonce, &ct, &aad)?;
+    sig_key.zeroize();
+    Ok(b64_enc(&pt))
+}
+
+#[tauri::command]
+pub fn pqc_wrap_vault(key_b64: String, plaintext_b64: String, aad_b64: String) -> Result<String, String> {
+    let nonce = random_bytes_vec(AES256GCM_NONCE_LEN)?;
+    let ct = aead_encrypt(&b64_dec(&key_b64)?, &nonce, &b64_dec(&plaintext_b64)?, &b64_dec(&aad_b64)?)?;
+    let mut out = Vec::with_capacity(nonce.len() + ct.len());
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ct);
+    Ok(b64_enc(&out))
+}
+
+#[tauri::command]
+pub fn pqc_unwrap_vault(key_b64: String, blob_b64: String, aad_b64: String) -> Result<String, String> {
+    let blob = b64_dec(&blob_b64)?;
+    if blob.len() < AES256GCM_NONCE_LEN + AES256GCM_TAG_LEN {
+        return Err("Vault blob truncated".into());
+    }
+    let key = b64_dec(&key_b64)?;
+    let aad = b64_dec(&aad_b64)?;
+    let res = aead_decrypt(&key, &blob[..AES256GCM_NONCE_LEN], &blob[AES256GCM_NONCE_LEN..], &aad)
+        .or_else(|_| {
+            if !aad.is_empty() {
+                aead_decrypt(&key, &blob[..AES256GCM_NONCE_LEN], &blob[AES256GCM_NONCE_LEN..], &[])
+            } else {
+                Err("Vault decrypt failed".into())
+            }
+        })?;
+    Ok(b64_enc(&res))
+}
+
+#[tauri::command]
+pub fn pqc_encrypt_device_label(key_b64: String, device_id: String, label: String) -> Result<String, String> {
+    let nonce = random_bytes_vec(AES256GCM_NONCE_LEN)?;
+    let aad = build_device_label_aad(&device_id)?;
+    let ct = aead_encrypt(&b64_dec(&key_b64)?, &nonce, label.as_bytes(), &aad)?;
+    let mut out = Vec::with_capacity(nonce.len() + ct.len());
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ct);
+    Ok(b64_enc(&out))
+}
+
+#[tauri::command]
+pub fn pqc_decrypt_device_label(key_b64: String, device_id: String, blob_b64: String) -> Result<String, String> {
+    let blob = b64_dec(&blob_b64)?;
+    if blob.len() < AES256GCM_NONCE_LEN + AES256GCM_TAG_LEN {
+        return Err("Device label blob truncated".into());
+    }
+    let key = b64_dec(&key_b64)?;
+    let aad = build_device_label_aad(&device_id)?;
+    let plain = aead_decrypt(&key, &blob[..AES256GCM_NONCE_LEN], &blob[AES256GCM_NONCE_LEN..], &aad)
+        .or_else(|_| aead_decrypt(&key, &blob[..AES256GCM_NONCE_LEN], &blob[AES256GCM_NONCE_LEN..], &[]))?;
+    String::from_utf8(plain).map_err(|e| format!("Invalid UTF-8 label: {e}"))
+}
+
+#[tauri::command]
+pub fn pqc_encode_p2p_chunk(transfer_id: String, file_key_b64: String, chunk_index: u64, plaintext_b64: String, is_final: bool, nonce_b64: Option<String>) -> Result<String, String> {
+    let n_vec = match nonce_b64 {
+        Some(n) => Some(b64_dec(&n)?),
+        None => None,
+    };
+    let frame = encode_p2p_chunk(&transfer_id, &b64_dec(&file_key_b64)?, chunk_index, &b64_dec(&plaintext_b64)?, is_final, n_vec.as_deref())?;
+    Ok(b64_enc(&frame))
+}
+
+#[tauri::command]
+pub fn pqc_decode_p2p_chunk(transfer_id: String, file_key_b64: String, expected_chunk_index: u64, frame_b64: String) -> Result<DecodedChunkDto, String> {
+    let (pt, is_final) = decode_p2p_chunk(&transfer_id, &b64_dec(&file_key_b64)?, expected_chunk_index, &b64_dec(&frame_b64)?)?;
+    Ok(DecodedChunkDto { plaintext_b64: b64_enc(&pt), is_final })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    #[test]
+    fn verifies_pqc_v1_vectors_byte_for_byte() {
+        let raw = include_str!("../../../campfire-sdk/vectors/pqc_v1_vectors.json");
+        let v: Value = serde_json::from_str(raw).expect("parse pqc_v1_vectors.json");
+
+        // Hybrid KEM decapsulation matches exact shared secret
+        let hkem = &v["hybrid_kem"];
+        let dk_priv = hex::decode(hkem["dk_kem_priv_hex"].as_str().unwrap()).unwrap();
+        let dk_pub = hex::decode(hkem["dk_kem_pub_hex"].as_str().unwrap()).unwrap();
+        let kem_ct = hex::decode(hkem["kem_ciphertext_hex"].as_str().unwrap()).unwrap();
+        let expected_ss = hex::decode(hkem["shared_secret_hex"].as_str().unwrap()).unwrap();
+        assert_eq!(kem_public_from_private(&dk_priv).unwrap(), dk_pub);
+        assert_eq!(kem_decapsulate(&dk_priv, &kem_ct).unwrap(), expected_ss);
+
+        // Fresh KEM roundtrip
+        let (fpub, fpriv) = kem_keygen().unwrap();
+        let (fct, fss1) = kem_encapsulate(&fpub).unwrap();
+        let fss2 = kem_decapsulate(&fpriv, &fct).unwrap();
+        assert_eq!(fss1, fss2);
+
+        // Hybrid signature verify & fresh roundtrip
+        let hsig = &v["hybrid_sig"];
+        let ik_pub = hex::decode(hsig["ik_sig_pub_hex"].as_str().unwrap()).unwrap();
+        let ik_priv = hex::decode(hsig["ik_sig_priv_hex"].as_str().unwrap()).unwrap();
+        let dom = hsig["domain_prefix_utf8"].as_str().unwrap().as_bytes();
+        let msg = hex::decode(hsig["message_hex"].as_str().unwrap()).unwrap();
+        let sig = hex::decode(hsig["signature_hex"].as_str().unwrap()).unwrap();
+        let fp = hsig["fingerprint_sha384_hex"].as_str().unwrap();
+        assert_eq!(hex::encode(sha384_bytes(&ik_pub)), fp);
+        assert_eq!(sig_public_from_private(&ik_priv).unwrap(), ik_pub);
+        assert!(hybrid_verify(&ik_pub, dom, &msg, &sig));
+        let fresh_sig = hybrid_sign(&ik_priv, dom, &msg).unwrap();
+        assert!(hybrid_verify(&ik_pub, dom, &msg, &fresh_sig));
+
+        // AEAD root + reply messages
+        let aead = &v["aead_message"];
+        let cek = hex::decode(aead["cek_hex"].as_str().unwrap()).unwrap();
+        for case_name in ["root_message", "reply_message"] {
+            let c = &aead[case_name];
+            let ch = c["channel_id"].as_str().unwrap();
+            let obj = c["obj_uuid"].as_str().unwrap();
+            let auth = c["author_id"].as_str().unwrap();
+            let epoch = c["epoch"].as_u64().unwrap();
+            let rep = c["reply_to_id"].as_str();
+            let nonce = hex::decode(c["nonce_hex"].as_str().unwrap()).unwrap();
+            let expected_k = hex::decode(c["k_obj_hex"].as_str().unwrap()).unwrap();
+            let expected_aad = hex::decode(c["aad_hex"].as_str().unwrap()).unwrap();
+            let pt = hex::decode(c["plaintext_hex"].as_str().unwrap()).unwrap();
+            let expected_ct = hex::decode(c["ciphertext_with_tag_hex"].as_str().unwrap()).unwrap();
+            assert_eq!(derive_obj_key(&cek, &nonce, obj).unwrap(), expected_k);
+            assert_eq!(build_message_aad(ch, obj, auth, epoch, rep).unwrap(), expected_aad);
+            assert_eq!(aead_encrypt(&expected_k, &nonce, &pt, &expected_aad).unwrap(), expected_ct);
+            assert_eq!(aead_decrypt(&expected_k, &nonce, &expected_ct, &expected_aad).unwrap(), pt);
+        }
+
+        // MEK derivation
+        let mek = &v["mek"];
+        let mek_cek = hex::decode(mek["cek_hex"].as_str().unwrap()).unwrap();
+        let mek_ch = mek["channel_id"].as_str().unwrap();
+        for case in mek["cases"].as_array().unwrap() {
+            let ep = case["epoch"].as_u64().unwrap();
+            let exp = hex::decode(case["mek_hex"].as_str().unwrap()).unwrap();
+            assert_eq!(derive_mek(&mek_cek, mek_ch, ep).unwrap(), exp);
+        }
+
+        // Argon2id Password KDF
+        let pk = &v["password_kdf"];
+        let master = argon2_derive(
+            pk["password_utf8"].as_str().unwrap().as_bytes(),
+            &hex::decode(pk["salt_hex"].as_str().unwrap()).unwrap(),
+            pk["argon2id_params"]["memory_kib"].as_u64().unwrap() as u32,
+            pk["argon2id_params"]["time_cost"].as_u64().unwrap() as u32,
+            pk["argon2id_params"]["parallelism"].as_u64().unwrap() as u32,
+        ).unwrap();
+        assert_eq!(hex::encode(master), pk["master_hex"].as_str().unwrap());
+        assert_eq!(hex::encode(hkdf_sha384(&master, &[], AUTH_SECRET_INFO, 32).unwrap()), pk["auth_secret_hex"].as_str().unwrap());
+        assert_eq!(hex::encode(hkdf_sha384(&master, &[], VAULT_KEY_INFO, 32).unwrap()), pk["vault_key_hex"].as_str().unwrap());
+
+        // Argon2id Recovery KDF
+        let rk = &v["recovery_kdf"];
+        let rmaster = argon2_derive(
+            rk["recovery_key_utf8"].as_str().unwrap().as_bytes(),
+            &hex::decode(rk["salt_hex"].as_str().unwrap()).unwrap(),
+            rk["argon2id_params"]["memory_kib"].as_u64().unwrap() as u32,
+            rk["argon2id_params"]["time_cost"].as_u64().unwrap() as u32,
+            rk["argon2id_params"]["parallelism"].as_u64().unwrap() as u32,
+        ).unwrap();
+        assert_eq!(hex::encode(rmaster), rk["master_hex"].as_str().unwrap());
+        assert_eq!(hex::encode(hkdf_sha384(&rmaster, &[], RECOVERY_AUTH_INFO, 32).unwrap()), rk["recovery_auth_secret_hex"].as_str().unwrap());
+        assert_eq!(hex::encode(hkdf_sha384(&rmaster, &[], RECOVERY_VAULT_INFO, 32).unwrap()), rk["recovery_vault_key_hex"].as_str().unwrap());
+
+        // CEK Envelope wrap/unwrap roundtrip
+        let (r_pub, r_priv) = kem_keygen().unwrap();
+        let (s_pub, s_priv) = sig_keygen().unwrap();
+        let env = pqc_wrap_cek_envelope(
+            "01950000-0000-7000-8000-000000000001".into(),
+            1,
+            "sender-dev".into(),
+            b64_enc(&s_priv),
+            "recip-dev".into(),
+            b64_enc(&r_pub),
+            b64_enc(&cek),
+        ).unwrap();
+        let unwrapped = pqc_unwrap_cek_envelope(
+            "01950000-0000-7000-8000-000000000001".into(),
+            1,
+            "sender-dev".into(),
+            b64_enc(&s_pub),
+            "recip-dev".into(),
+            b64_enc(&r_priv),
+            env.kem_ciphertext_b64,
+            env.wrapped_cek_b64,
+            env.sender_sig_b64,
+        ).unwrap();
+        assert_eq!(b64_dec(&unwrapped).unwrap(), cek);
+    }
+
+    #[test]
+    fn verifies_p2p_file_v1_vectors_byte_for_byte() {
+        let raw = include_str!("../../../campfire-sdk/vectors/p2p_file_v1_vectors.json");
+        let v: Value = serde_json::from_str(raw).expect("parse p2p_file_v1_vectors.json");
+
+        // Signal
+        let s = &v["signal"];
+        let cek = hex::decode(s["cek_hex"].as_str().unwrap()).unwrap();
+        let dm_id = s["dm_id"].as_str().unwrap();
+        let tx_id = s["transfer_id"].as_str().unwrap();
+        let sender_uid = s["sender_user_id"].as_str().unwrap();
+        let epoch = s["epoch"].as_u64().unwrap();
+        let key = derive_p2p_signal_key(&cek, dm_id, epoch).unwrap();
+        assert_eq!(hex::encode(&key), s["signal_key_hex"].as_str().unwrap());
+        let aad = build_p2p_signal_aad(dm_id, tx_id, sender_uid, epoch).unwrap();
+        assert_eq!(hex::encode(&aad), s["aad_hex"].as_str().unwrap());
+        let nonce = hex::decode(s["nonce_hex"].as_str().unwrap()).unwrap();
+        let pt = hex::decode(s["plaintext_hex"].as_str().unwrap()).unwrap();
+        let ct = aead_encrypt(&key, &nonce, &pt, &aad).unwrap();
+        assert_eq!(hex::encode(&ct), s["ciphertext_with_tag_hex"].as_str().unwrap());
+
+        // CFP2 Chunks
+        let c = &v["chunk_transfer"];
+        let c_tx = c["transfer_id"].as_str().unwrap();
+        let fkey = hex::decode(c["file_key_hex"].as_str().unwrap()).unwrap();
+        for ch in c["chunks"].as_array().unwrap() {
+            let idx = ch["chunk_index"].as_u64().unwrap();
+            let flags = ch["flags"].as_u64().unwrap() as u8;
+            let c_nonce = hex::decode(ch["nonce_hex"].as_str().unwrap()).unwrap();
+            let c_pt = hex::decode(ch["plaintext_hex"].as_str().unwrap()).unwrap();
+            let frame = encode_p2p_chunk(c_tx, &fkey, idx, &c_pt, flags == 1, Some(&c_nonce)).unwrap();
+            assert_eq!(hex::encode(&frame), ch["frame_hex"].as_str().unwrap());
+            let (dec_pt, is_fin) = decode_p2p_chunk(c_tx, &fkey, idx, &frame).unwrap();
+            assert_eq!(dec_pt, c_pt);
+            assert_eq!(is_fin, flags == 1);
+        }
+
+        // Attachment
+        let att = &v["attachment"];
+        let a_ch = att["channel_id"].as_str().unwrap();
+        let a_id = att["attachment_id"].as_str().unwrap();
+        let a_key = hex::decode(att["file_key_hex"].as_str().unwrap()).unwrap();
+        let a_nonce = hex::decode(att["nonce_hex"].as_str().unwrap()).unwrap();
+        let a_aad = build_attachment_aad(a_ch, a_id, att["is_preview"].as_bool().unwrap()).unwrap();
+        assert_eq!(hex::encode(&a_aad), att["aad_hex"].as_str().unwrap());
+        let a_pt = hex::decode(att["plaintext_hex"].as_str().unwrap()).unwrap();
+        let a_ct = aead_encrypt(&a_key, &a_nonce, &a_pt, &a_aad).unwrap();
+        assert_eq!(hex::encode(&a_ct), att["ciphertext_with_tag_hex"].as_str().unwrap());
+        assert_eq!(hex::encode(sha384_bytes(&a_pt)), att["expected_sha384_hex"].as_str().unwrap());
+    }
+}

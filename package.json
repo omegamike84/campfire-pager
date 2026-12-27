@@ -1,0 +1,26 @@
+{
+  "name": "campfire-pager",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Lightweight AIM/ICQ/Pidgin-inspired multi-account desktop pager for Campfire (Tauri v2 + Pure-Rust PQ + @campfire/sdk)",
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "tauri": "tauri",
+    "smoke": "CAMPFIRE_PAGER_SMOKE_CHECK=1 tauri dev"
+  },
+  "dependencies": {
+    "@campfire/sdk": "file:../campfire-sdk/ts",
+    "@tauri-apps/api": "^2.2.0",
+    "livekit-client": "^2.9.0",
+    "preact": "^10.25.0"
+  },
+  "devDependencies": {
+    "@preact/preset-vite": "^2.9.0",
+    "@tauri-apps/cli": "^2.2.0",
+    "typescript": "^5.7.0",
+    "vite": "^6.0.0"
+  }
+}

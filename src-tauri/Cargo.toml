@@ -1,0 +1,42 @@
+[package]
+name = "campfire-pager"
+version = "0.1.0"
+description = "Lightweight multi-account post-quantum E2EE desktop pager for Campfire"
+authors = ["Campfire Contributors"]
+license = "Apache-2.0"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+rustls-pemfile = "2"
+rustls-pki-types = "1"
+webpki-roots = "0.26"
+futures-util = "0.3"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+base64 = "0.22"
+hex = "0.4"
+rand_core = { version = "0.6", features = ["getrandom"] }
+getrandom = "0.2"
+zeroize = { version = "1", features = ["derive"] }
+
+# Pure-Rust Post-Quantum Hybrid Cryptography (CampfireCrypto v1)
+fips203 = "0.4"
+fips204 = "0.4"
+x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
+ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
+aes-gcm = "0.10"
+hkdf = "0.12"
+hmac = "0.12"
+sha2 = "0.10"
+argon2 = "0.5"
+subtle = "2"
