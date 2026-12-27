@@ -4,6 +4,7 @@ mod net;
 mod pqc;
 mod store;
 mod tray;
+mod windows;
 
 use net::NetState;
 use std::sync::atomic::Ordering;
@@ -142,6 +143,8 @@ fn main() {
             tray::tray_set_behavior,
             tray::tray_set_unread_badge,
             tray::tray_show_main,
+            // Pop-Out Windows
+            windows::open_popout_window,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Campfire Pager");
