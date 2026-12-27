@@ -7,13 +7,14 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
 use tokio::sync::{mpsc, Mutex};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use url::Url;
+use url::{Host, Url};
 
 const MAX_DEFAULT_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_KEYS_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -23,8 +24,9 @@ const FORBIDDEN_WS_QUERY_PARAMS: &[&str] = &["token", "access_token", "jwt", "au
 
 pub struct NetState {
     http_clients: Mutex<HashMap<String, reqwest::Client>>,
-    ws_senders: Mutex<HashMap<String, mpsc::Sender<WsCommand>>>,
+    ws_senders: Arc<Mutex<HashMap<String, mpsc::Sender<WsCommand>>>>,
     ca_pems: Mutex<HashMap<String, String>>,
+    allowed_origins: Mutex<HashSet<String>>,
 }
 
 enum WsCommand {
@@ -36,8 +38,9 @@ impl Default for NetState {
     fn default() -> Self {
         Self {
             http_clients: Mutex::new(HashMap::new()),
-            ws_senders: Mutex::new(HashMap::new()),
+            ws_senders: Arc::new(Mutex::new(HashMap::new())),
             ca_pems: Mutex::new(HashMap::new()),
+            allowed_origins: Mutex::new(HashSet::new()),
         }
     }
 }
@@ -131,8 +134,47 @@ fn build_rustls_client_config(ca_pem: Option<&str>) -> Result<rustls::ClientConf
     .with_no_client_auth())
 }
 
+fn is_blocked_metadata_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_link_local(), // blocks 169.254.0.0/16 incl. 169.254.169.254
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return mapped.is_link_local();
+            }
+            let seg0 = v6.segments()[0];
+            (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        }
+    }
+}
+
+fn validate_safe_origin(url_str: &str) -> Result<String, String> {
+    let parsed = Url::parse(url_str).map_err(|e| format!("Invalid URL: {e}"))?;
+    match parsed.host() {
+        Some(Host::Ipv4(v4)) if is_blocked_metadata_ip(IpAddr::V4(v4)) => {
+            return Err("Link-local / cloud metadata address is blocked".into());
+        }
+        Some(Host::Ipv6(v6)) if is_blocked_metadata_ip(IpAddr::V6(v6)) => {
+            return Err("Link-local / cloud metadata address is blocked".into());
+        }
+        Some(Host::Domain(dom)) => {
+            if let Ok(ip) = dom.parse::<IpAddr>() {
+                if is_blocked_metadata_ip(ip) {
+                    return Err("Link-local / cloud metadata address is blocked".into());
+                }
+            }
+        }
+        None => return Err("URL missing host".into()),
+        _ => {}
+    }
+    origin_key(url_str)
+}
+
 pub(crate) fn origin_key_pub(url_str: &str) -> Result<String, String> {
     origin_key(url_str)
+}
+
+pub(crate) fn validate_safe_origin_pub(url_str: &str) -> Result<String, String> {
+    validate_safe_origin(url_str)
 }
 
 pub(crate) fn build_rustls_client_config_pub(ca_pem: Option<&str>) -> Result<rustls::ClientConfig, String> {
@@ -167,12 +209,27 @@ impl NetState {
 }
 
 #[tauri::command]
+pub async fn net_register_origin(
+    window: tauri::WebviewWindow,
+    state: State<'_, NetState>,
+    server_url: String,
+) -> Result<(), String> {
+    crate::require_main_window(&window)?;
+    let key = validate_safe_origin(&server_url)?;
+    state.allowed_origins.lock().await.insert(key);
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn net_set_server_ca_pem(
+    window: tauri::WebviewWindow,
     state: State<'_, NetState>,
     server_url: String,
     ca_pem: Option<String>,
 ) -> Result<(), String> {
-    let key = origin_key(&server_url)?;
+    crate::require_main_window(&window)?;
+    let key = validate_safe_origin(&server_url)?;
+    state.allowed_origins.lock().await.insert(key.clone());
     {
         let mut pems = state.ca_pems.lock().await;
         match ca_pem {
@@ -190,10 +247,17 @@ pub async fn net_set_server_ca_pem(
 
 #[tauri::command]
 pub async fn net_http_request(
+    window: tauri::WebviewWindow,
     state: State<'_, NetState>,
     req: HttpRequestDto,
 ) -> Result<HttpResponseDto, String> {
-    let origin = origin_key(&req.url)?;
+    crate::require_main_window(&window)?;
+    let origin = validate_safe_origin(&req.url)?;
+    if !state.allowed_origins.lock().await.contains(&origin) {
+        return Err(format!(
+            "Origin '{origin}' is not registered; add server first"
+        ));
+    }
     let client = state.get_http_client(&origin).await?;
     let method = reqwest::Method::from_bytes(req.method.to_uppercase().as_bytes())
         .map_err(|e| format!("Invalid HTTP method: {e}"))?;
@@ -212,15 +276,18 @@ pub async fn net_http_request(
         builder = builder.body(bytes);
     }
 
-    let max_cap = req.max_response_bytes.unwrap_or_else(|| {
-        if req.url.contains("/keys") {
-            MAX_KEYS_RESPONSE_BYTES
-        } else if req.url.contains("/attachments/") {
-            MAX_ATTACHMENT_RESPONSE_BYTES
-        } else {
-            MAX_DEFAULT_RESPONSE_BYTES
-        }
-    });
+    let max_cap = req
+        .max_response_bytes
+        .map(|n| n.clamp(1024, MAX_ATTACHMENT_RESPONSE_BYTES))
+        .unwrap_or_else(|| {
+            if req.url.contains("/keys") {
+                MAX_KEYS_RESPONSE_BYTES
+            } else if req.url.contains("/attachments/") {
+                MAX_ATTACHMENT_RESPONSE_BYTES
+            } else {
+                MAX_DEFAULT_RESPONSE_BYTES
+            }
+        });
 
     let mut resp = builder
         .send()
@@ -255,21 +322,31 @@ pub async fn net_http_request(
 
 #[tauri::command]
 pub async fn net_ws_connect(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, NetState>,
     conn_id: String,
     url: String,
 ) -> Result<(), String> {
+    crate::require_main_window(&window)?;
     let parsed = validate_ws_url(&url)?;
-    let origin = origin_key(&url)?;
+    let origin = validate_safe_origin(&url)?;
+    if !state.allowed_origins.lock().await.contains(&origin) {
+        return Err(format!(
+            "Origin '{origin}' is not registered; add server first"
+        ));
+    }
     let ca_pem = state.ca_pems.lock().await.get(&origin).cloned();
     let tls_cfg = build_rustls_client_config(ca_pem.as_deref())?;
     let connector = tokio_tungstenite::Connector::Rustls(Arc::new(tls_cfg));
 
     let (tx, mut rx) = mpsc::channel::<WsCommand>(64);
-    state.ws_senders.lock().await.insert(conn_id.clone(), tx);
+    let tx_check = tx.clone();
+    if let Some(prev) = state.ws_senders.lock().await.insert(conn_id.clone(), tx) {
+        let _ = prev.try_send(WsCommand::Close(Some(1000), Some("replaced".into())));
+    }
 
-    let ws_senders_app = app.clone();
+    let ws_senders_ref = Arc::clone(&state.ws_senders);
     let cid = conn_id.clone();
     let target_url = parsed.to_string();
 
@@ -285,6 +362,11 @@ pub async fn net_ws_connect(
         let ws_stream = match connect_res {
             Ok((stream, _)) => stream,
             Err(e) => {
+                let mut map = ws_senders_ref.lock().await;
+                if map.get(&cid).is_some_and(|s| s.same_channel(&tx_check)) {
+                    map.remove(&cid);
+                }
+                drop(map);
                 let _ = app.emit(
                     "net-ws-error",
                     WsEventPayload {
@@ -390,7 +472,13 @@ pub async fn net_ws_connect(
             }
         }
 
-        let _ = ws_senders_app.emit(
+        let mut map = ws_senders_ref.lock().await;
+        if map.get(&cid).is_some_and(|s| s.same_channel(&tx_check)) {
+            map.remove(&cid);
+        }
+        drop(map);
+
+        let _ = app.emit(
             "net-ws-close",
             WsEventPayload {
                 conn_id: cid,
@@ -406,10 +494,12 @@ pub async fn net_ws_connect(
 
 #[tauri::command]
 pub async fn net_ws_send(
+    window: tauri::WebviewWindow,
     state: State<'_, NetState>,
     conn_id: String,
     data: String,
 ) -> Result<(), String> {
+    crate::require_main_window(&window)?;
     if data.len() > MAX_WS_FRAME_BYTES {
         return Err("Outbound WS frame exceeds 256 KiB cap".into());
     }
@@ -428,11 +518,13 @@ pub async fn net_ws_send(
 
 #[tauri::command]
 pub async fn net_ws_close(
+    window: tauri::WebviewWindow,
     state: State<'_, NetState>,
     conn_id: String,
     code: Option<u16>,
     reason: Option<String>,
 ) -> Result<(), String> {
+    crate::require_main_window(&window)?;
     if let Some(sender) = state.ws_senders.lock().await.remove(&conn_id) {
         let _ = sender.send(WsCommand::Close(code, reason)).await;
     }
@@ -450,6 +542,16 @@ mod tests {
         assert_eq!(origin_key("ws://127.0.0.1:8000/api/v1/ws").unwrap(), "http://127.0.0.1:8000");
         assert_eq!(origin_key("HTTP://LocalHost:8080/foo").unwrap(), "http://localhost:8080");
         assert!(origin_key("ftp://cf.example.com/file").is_err());
+    }
+
+    #[test]
+    fn validate_safe_origin_blocks_link_local_metadata() {
+        assert!(validate_safe_origin("https://cf.example.com").is_ok());
+        assert!(validate_safe_origin("http://127.0.0.1:8000").is_ok());
+        assert!(validate_safe_origin("http://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_safe_origin("http://169.254.1.2/foo").is_err());
+        assert!(validate_safe_origin("http://[fe80::1]/foo").is_err());
+        assert!(validate_safe_origin("http://[::ffff:169.254.169.254]/foo").is_err());
     }
 
     #[test]

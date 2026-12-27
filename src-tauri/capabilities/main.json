@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
-  "identifier": "default",
-  "description": "Default capability for Campfire Pager main window",
-  "windows": ["main", "popout-*"],
+  "identifier": "main",
+  "description": "Capability for Campfire Pager main window",
+  "windows": ["main"],
   "permissions": [
     "core:default",
     "core:event:default",

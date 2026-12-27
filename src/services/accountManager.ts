@@ -2,7 +2,10 @@ import {
   b64Decode,
   b64Encode,
   CampfirePortableClient,
+  PortableTofuMismatchError,
   PortableTofuPinStore,
+  utf8Decode,
+  utf8Encode,
   type Channel,
   type DecryptedMessage,
   type DmThread,
@@ -11,7 +14,14 @@ import {
   type ReadState,
   type WsLike,
 } from "@campfire/sdk/browser";
-import { createTauriCryptoProvider, createTauriFetch, createTauriWsFactory, setServerCaPem } from "../sdk/tauriAdapters";
+import {
+  createTauriCryptoProvider,
+  createTauriFetch,
+  createTauriWsFactory,
+  registerAllowedOrigin,
+  setServerCaPem,
+} from "../sdk/tauriAdapters";
+import { sanitizeUntrustedText } from "../utils/chatFormat";
 import {
   makeAccountKey,
   storeDeleteAccount,
@@ -39,7 +49,8 @@ export interface AccountRuntimeState {
 
 export type ManagerEvent =
   | { type: "accounts_changed" }
-  | { type: "message"; accountKey: string; channelId: string; message: DecryptedMessage; raw: Record<string, any> }
+  | { type: "cek_updated"; accountKey: string; channelId: string }
+  | { type: "message"; accountKey: string; channelId: string; message: DecryptedMessage; cached: CachedMessage; raw: Record<string, any> }
   | { type: "message_deleted"; accountKey: string; channelId: string; messageId: string }
   | { type: "presence_change"; accountKey: string; userId: string; username: string; previous: string | null; next: string | null }
   | { type: "friend_request"; accountKey: string; fromHandle: string }
@@ -47,7 +58,17 @@ export type ManagerEvent =
   | { type: "p2p_signal"; accountKey: string; payload: Record<string, any> }
   | { type: "avatar_updated"; accountKey: string; userId: string; sha256: string | null }
   | { type: "emoji_updated"; accountKey: string; action: string; shortcode: string }
-  | { type: "key_changed"; accountKey: string; userId: string; oldFp: string; newFp: string };
+  | { type: "key_changed"; accountKey: string; userId: string; peerName: string; detail: string; oldFp: string; newFp: string };
+
+export function isHttpStatus(err: unknown, code: number): boolean {
+  if (!err || typeof err !== "object") {
+    return String(err).includes(`HTTP ${code}`) || String(err).includes(`status ${code}`);
+  }
+  const status = (err as { status?: unknown; statusCode?: unknown }).status ?? (err as { statusCode?: unknown }).statusCode;
+  if (Number(status) === code) return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes(`(${code})`) || msg.includes(`HTTP ${code}`) || msg.includes(`status ${code}`) || msg.includes(` ${code}:`);
+}
 
 const REFRESH_INTERVAL_MS = 10 * 60 * 1000; // proactive JWT refresh every 10 min
 
@@ -123,6 +144,7 @@ export class AccountManager {
 
     const rows = await storeListAccounts();
     for (const row of rows) {
+      await registerAllowedOrigin(row.payload.server_url).catch(() => {});
       if (row.payload.ca_pem) {
         await setServerCaPem(row.payload.server_url, row.payload.ca_pem);
       }
@@ -200,6 +222,7 @@ export class AccountManager {
       refresh_token: client.getRefreshToken(),
       cek_keyring: client.exportKeyring(),
     };
+    await registerAllowedOrigin(merged.server_url);
     await storeUpsertAccount(accountKey, merged.server_url, merged.username, true, merged);
     this.stopAccountTimersAndWs(accountKey);
 
@@ -331,9 +354,10 @@ export class AccountManager {
       acc.payload.home_domain = info.home_domain || acc.payload.home_domain;
       acc.payload.server_sig_fingerprint = info.server_sig_fingerprint_sha384;
 
-      await this.refreshDirectoryState(accountKey);
+      await this.refreshDirectoryState(accountKey, { deferCekUnwrap: true });
       this.openWebSocket(accountKey);
       this.scheduleProactiveRefresh(accountKey);
+      void this.backgroundUnwrapAndHydrate(accountKey);
     } catch (err) {
       const msg = String(err);
       if (msg.includes("401") || msg.toLowerCase().includes("unauthorized")) {
@@ -348,7 +372,219 @@ export class AccountManager {
     }
   }
 
-  async refreshDirectoryState(accountKey: string): Promise<void> {
+  private async decryptGroupDmNames(acc: AccountRuntimeState): Promise<boolean> {
+    let changed = false;
+    for (const dm of acc.dms) {
+      if (!dm.is_group || !dm.name_ciphertext_b64 || !dm.name_nonce_b64) continue;
+      const cek =
+        acc.client.getChannelCek(dm.channel_id, dm.current_key_epoch) ??
+        acc.client.getLatestChannelCek(dm.channel_id)?.cek;
+      if (!cek) continue;
+      try {
+        const plainBytes = await acc.client.crypto.aeadDecrypt(
+          cek,
+          b64Decode(dm.name_nonce_b64),
+          b64Decode(dm.name_ciphertext_b64),
+          utf8Encode(`campfire-dm-name-v1|${dm.dm_id}`),
+        );
+        const name = sanitizeUntrustedText(utf8Decode(plainBytes)).trim();
+        if (name && dm.peer_display_name !== name) {
+          dm.peer_display_name = name;
+          changed = true;
+        }
+      } catch {
+        // Keep existing fallback label if key/epoch does not match.
+      }
+    }
+    return changed;
+  }
+
+  async ensureChannelCek(
+    accountKey: string,
+    channelId: string,
+    options: { isDm?: boolean; forceRefresh?: boolean } = {},
+  ): Promise<{ epoch: number; cek: Uint8Array }> {
+    const acc = this.accounts.get(accountKey);
+    if (!acc) throw new Error("Account disconnected");
+
+    let dm = acc.dms.find((d) => d.channel_id === channelId);
+    let ch = acc.channels.find((c) => c.id === channelId);
+    let isDm = options.isDm ?? Boolean(dm);
+    let knownEpoch = Math.max(1, Number(dm?.current_key_epoch ?? ch?.current_key_epoch ?? 1));
+
+    if (!options.forceRefresh) {
+      const cached = acc.client.getLatestChannelCek(channelId);
+      if (cached && cached.epoch >= knownEpoch) {
+        return cached;
+      }
+    }
+
+    const beforeEpoch = acc.client.getLatestChannelCek(channelId)?.epoch ?? 0;
+    try {
+      await acc.client.fetchAndUnwrapEnvelopes(channelId, 1);
+    } catch (err) {
+      if (isHttpStatus(err, 401)) throw err;
+    }
+
+    let latest = acc.client.getLatestChannelCek(channelId);
+    if (latest && latest.epoch >= knownEpoch && (!options.forceRefresh || latest.epoch > beforeEpoch)) {
+      await this.persistAccount(accountKey);
+      this.emit({ type: "cek_updated", accountKey, channelId });
+      return latest;
+    }
+
+    // Refresh authoritative channel/DM metadata from server to get current_key_epoch.
+    if (isDm) {
+      acc.dms = await acc.client.listDms().catch(() => acc.dms);
+      dm = acc.dms.find((d) => d.channel_id === channelId);
+    } else {
+      acc.channels = await acc.client.listChannels().catch(() => acc.channels);
+      ch = acc.channels.find((c) => c.id === channelId);
+      if (!ch) {
+        acc.dms = await acc.client.listDms().catch(() => acc.dms);
+        dm = acc.dms.find((d) => d.channel_id === channelId);
+        if (dm) isDm = true;
+      }
+    }
+    const serverEpoch = Math.max(1, Number(dm?.current_key_epoch ?? ch?.current_key_epoch ?? knownEpoch));
+    knownEpoch = serverEpoch;
+
+    latest = acc.client.getLatestChannelCek(channelId);
+    if (latest && latest.epoch >= serverEpoch && (!options.forceRefresh || latest.epoch > beforeEpoch)) {
+      await this.persistAccount(accountKey);
+      this.emit({ type: "cek_updated", accountKey, channelId });
+      return latest;
+    }
+
+    if (serverEpoch > (latest?.epoch ?? 0)) {
+      try {
+        await acc.client.fetchAndUnwrapEnvelopes(channelId, 1);
+      } catch (err) {
+        if (isHttpStatus(err, 401)) throw err;
+      }
+      latest = acc.client.getLatestChannelCek(channelId);
+      if (latest && latest.epoch >= serverEpoch && (!options.forceRefresh || latest.epoch > beforeEpoch)) {
+        await this.persistAccount(accountKey);
+        this.emit({ type: "cek_updated", accountKey, channelId });
+        return latest;
+      }
+    }
+
+    const noKeyMsg =
+      "This device does not have the encryption key for this channel yet. Open Campfire on an existing device or ask a channel admin to share or rotate keys.";
+
+    const setLocalEpoch = (ep: number) => {
+      const mDm = acc.dms.find((d) => d.channel_id === channelId);
+      if (mDm && ep > mDm.current_key_epoch) mDm.current_key_epoch = ep;
+      const mCh = acc.channels.find((c) => c.id === channelId);
+      if (mCh && ep > mCh.current_key_epoch) mCh.current_key_epoch = ep;
+    };
+
+    // Attempt to bootstrap epoch 1 if server has no epoch metadata yet.
+    if (serverEpoch <= 1 && !acc.client.getLatestChannelCek(channelId)) {
+      try {
+        await acc.client.createEpoch(channelId, 1, "initial");
+        const cek = await acc.client.wrapAndUploadCek(channelId, 1, { isDm });
+        setLocalEpoch(1);
+        await this.persistAccount(accountKey);
+        this.emit({ type: "cek_updated", accountKey, channelId });
+        this.emit({ type: "accounts_changed" });
+        return { epoch: 1, cek };
+      } catch (err) {
+        if (isHttpStatus(err, 403)) {
+          throw new Error(noKeyMsg);
+        }
+        if (isHttpStatus(err, 409)) {
+          await acc.client.fetchAndUnwrapEnvelopes(channelId, 1).catch(() => 0);
+          const got = acc.client.getLatestChannelCek(channelId);
+          if (got && got.epoch >= 1) {
+            await this.persistAccount(accountKey);
+            this.emit({ type: "cek_updated", accountKey, channelId });
+            return got;
+          }
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    // Advance monotonically to next epoch (e.g. new device on DM/Group DM or staff on text channel).
+    const nextEpoch = Math.max(serverEpoch, acc.client.getLatestChannelCek(channelId)?.epoch ?? 0) + 1;
+    try {
+      await acc.client.createEpoch(channelId, nextEpoch, "new_device");
+      const cek = await acc.client.wrapAndUploadCek(channelId, nextEpoch, { isDm });
+      setLocalEpoch(nextEpoch);
+      await this.persistAccount(accountKey);
+      this.emit({ type: "cek_updated", accountKey, channelId });
+      this.emit({ type: "accounts_changed" });
+      return { epoch: nextEpoch, cek };
+    } catch (err) {
+      if (isHttpStatus(err, 403)) {
+        throw new Error(noKeyMsg);
+      }
+      if (isHttpStatus(err, 409)) {
+        await acc.client.fetchAndUnwrapEnvelopes(channelId, 1).catch(() => 0);
+        const got = acc.client.getLatestChannelCek(channelId);
+        if (got) {
+          await this.persistAccount(accountKey);
+          this.emit({ type: "cek_updated", accountKey, channelId });
+          return got;
+        }
+      }
+      throw err;
+    }
+  }
+
+  private async backgroundUnwrapAndHydrate(accountKey: string): Promise<void> {
+    const acc = this.accounts.get(accountKey);
+    if (!acc || !acc.enabled || this.disposed) return;
+
+    const pending: Array<{ cid: string; sinceEpoch: number }> = [];
+    for (const dm of acc.dms) {
+      const expected = Math.max(1, Number(dm.current_key_epoch || 1));
+      const latest = acc.client.getLatestChannelCek(dm.channel_id);
+      if (!latest || latest.epoch < expected) {
+        pending.push({ cid: dm.channel_id, sinceEpoch: latest ? latest.epoch + 1 : 1 });
+      }
+    }
+    for (const ch of acc.channels) {
+      if (ch.type !== "text") continue;
+      const expected = Math.max(1, Number(ch.current_key_epoch || 1));
+      const latest = acc.client.getLatestChannelCek(ch.id);
+      if (!latest || latest.epoch < expected) {
+        pending.push({ cid: ch.id, sinceEpoch: latest ? latest.epoch + 1 : 1 });
+      }
+    }
+
+    const updatedChannelIds: string[] = [];
+    const CONCURRENCY = 4;
+    for (let i = 0; i < pending.length; i += CONCURRENCY) {
+      if (this.disposed || !acc.enabled) return;
+      const batch = pending.slice(i, i + CONCURRENCY);
+      const results = await Promise.all(
+        batch.map((item) => acc.client.fetchAndUnwrapEnvelopes(item.cid, item.sinceEpoch).catch(() => 0)),
+      );
+      results.forEach((n, idx) => {
+        if (n > 0) updatedChannelIds.push(batch[idx].cid);
+      });
+    }
+
+    const renamed = await this.decryptGroupDmNames(acc);
+    if (updatedChannelIds.length > 0) {
+      await this.persistAccount(accountKey);
+      for (const cid of updatedChannelIds) {
+        this.emit({ type: "cek_updated", accountKey, channelId: cid });
+      }
+    }
+    if (updatedChannelIds.length > 0 || renamed) {
+      this.emit({ type: "accounts_changed" });
+    }
+  }
+
+  async refreshDirectoryState(
+    accountKey: string,
+    options: { deferCekUnwrap?: boolean } = {},
+  ): Promise<void> {
     const acc = this.accounts.get(accountKey);
     if (!acc) return;
     const [friends, dms, channels, readStates] = await Promise.all([
@@ -362,19 +598,12 @@ export class AccountManager {
     acc.channels = channels;
     acc.readStates = new Map(readStates.map((r) => [r.channel_id, r]));
 
-    // Unwrap CEK envelopes opportunistically for DMs & text channels
-    for (const dm of dms) {
-      if (!acc.client.getLatestChannelCek(dm.channel_id)) {
-        await acc.client.fetchAndUnwrapEnvelopes(dm.channel_id, 1).catch(() => 0);
-      }
-    }
-    for (const ch of channels) {
-      if (ch.type === "text" && !acc.client.getLatestChannelCek(ch.id)) {
-        await acc.client.fetchAndUnwrapEnvelopes(ch.id, 1).catch(() => 0);
-      }
-    }
-    await this.persistAccount(accountKey);
+    await this.decryptGroupDmNames(acc);
     this.emit({ type: "accounts_changed" });
+
+    if (!options.deferCekUnwrap) {
+      void this.backgroundUnwrapAndHydrate(accountKey);
+    }
   }
 
   private openWebSocket(accountKey: string): void {
@@ -491,8 +720,10 @@ export class AccountManager {
       const channelId = String(payload.channel_id ?? "");
       if (!channelId) return;
       try {
+        let unwrappedNewCek = false;
         if (!acc.client.getChannelCek(channelId, Number(payload.epoch ?? 1))) {
-          await acc.client.fetchAndUnwrapEnvelopes(channelId, Number(payload.epoch ?? 1));
+          const count = await acc.client.fetchAndUnwrapEnvelopes(channelId, 1);
+          unwrappedNewCek = count > 0;
         }
         const dec = await acc.client.decryptMessagePayload(payload);
         const envBody =
@@ -517,7 +748,9 @@ export class AccountManager {
           verified: dec.signature_valid,
         };
         await storeUpsertMessages([cached]);
-        await this.persistAccount(accountKey);
+        if (unwrappedNewCek) {
+          await this.persistAccount(accountKey);
+        }
 
         // Bump unread counters if not sent by self
         if (dec.author_id !== acc.payload.user_id) {
@@ -528,17 +761,67 @@ export class AccountManager {
             if (rs) rs.unread_count = (rs.unread_count || 0) + 1;
           }
         }
-        this.emit({ type: "message", accountKey, channelId, message: dec, raw: payload });
+        this.emit({ type: "message", accountKey, channelId, message: dec, cached, raw: payload });
         this.emit({ type: "accounts_changed" });
       } catch (err) {
-        if (String(err).toLowerCase().includes("tofu") || String(err).toLowerCase().includes("mismatch")) {
+        const detail = err instanceof Error ? err.message : String(err);
+        if (
+          err instanceof PortableTofuMismatchError ||
+          detail.toLowerCase().includes("tofu") ||
+          detail.toLowerCase().includes("mismatch")
+        ) {
+          const uid = String(payload.author_id ?? "");
+          const peerName =
+            acc.friends.find((f) => f.peer_user_id === uid)?.display_name ||
+            String(payload.author_display_name ?? payload.author_username ?? "") ||
+            (uid ? uid.slice(0, 8) : "Peer");
+          const fpMatch = /expected\s+([0-9a-f]+).*?got\s+([0-9a-f]+)/i.exec(detail);
           this.emit({
             type: "key_changed",
             accountKey,
-            userId: String(payload.author_id ?? ""),
-            oldFp: "pinned",
-            newFp: "changed",
+            userId: uid,
+            peerName,
+            detail,
+            oldFp: fpMatch?.[1] ?? "pinned",
+            newFp: fpMatch?.[2] ?? "changed",
           });
+        } else {
+          console.warn("[CampfirePager] Failed to decrypt incoming WS message:", channelId, detail);
+        }
+      }
+      return;
+    }
+
+    if (type === "cek_envelope_available") {
+      const channelId = String(payload.channel_id ?? "");
+      if (!channelId) return;
+      const incomingEpoch = Number(payload.epoch ?? 1);
+      if (Number.isFinite(incomingEpoch) && incomingEpoch > 0) {
+        const dm = acc.dms.find((d) => d.channel_id === channelId);
+        if (dm && incomingEpoch > dm.current_key_epoch) dm.current_key_epoch = incomingEpoch;
+        const ch = acc.channels.find((c) => c.id === channelId);
+        if (ch && incomingEpoch > ch.current_key_epoch) ch.current_key_epoch = incomingEpoch;
+      }
+      const count = await acc.client.fetchAndUnwrapEnvelopes(channelId, 1).catch(() => 0);
+      if (count > 0) {
+        await this.persistAccount(accountKey);
+        await this.decryptGroupDmNames(acc);
+        this.emit({ type: "cek_updated", accountKey, channelId });
+        this.emit({ type: "accounts_changed" });
+      }
+      return;
+    }
+
+    if (type === "cek_rotation_required") {
+      const channelId = String(payload.channel_id ?? "");
+      void this.refreshDirectoryState(accountKey);
+      if (channelId) {
+        const count = await acc.client.fetchAndUnwrapEnvelopes(channelId, 1).catch(() => 0);
+        if (count > 0) {
+          await this.persistAccount(accountKey);
+          await this.decryptGroupDmNames(acc);
+          this.emit({ type: "cek_updated", accountKey, channelId });
+          this.emit({ type: "accounts_changed" });
         }
       }
       return;
@@ -566,7 +849,14 @@ export class AccountManager {
       return;
     }
 
-    if (type === "dm_created" || type === "dm_updated" || type === "channel_created" || type === "channel_updated") {
+    if (
+      type === "dm_created" ||
+      type === "dm_updated" ||
+      type === "dm_members_updated" ||
+      type === "dm_removed" ||
+      type === "channel_created" ||
+      type === "channel_updated"
+    ) {
       void this.refreshDirectoryState(accountKey);
       return;
     }

@@ -17,8 +17,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Manager, State};
 use zeroize::Zeroizing;
 
@@ -132,11 +133,11 @@ pub struct StoreInner {
     use_os_keyring: bool,
 }
 
-pub struct StoreState(pub Mutex<Option<StoreInner>>);
+pub struct StoreState(pub Arc<Mutex<Option<StoreInner>>>);
 
 impl Default for StoreState {
     fn default() -> Self {
-        Self(Mutex::new(None))
+        Self(Arc::new(Mutex::new(None)))
     }
 }
 
@@ -163,6 +164,67 @@ fn chmod_0600(path: &Path) {
     }
 }
 
+fn ensure_private_dir(path: &Path) -> Result<(), String> {
+    fs::create_dir_all(path).map_err(|e| format!("Failed creating data dir: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::metadata(path) {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o700);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+    Ok(())
+}
+
+fn create_file_0600_if_missing(path: &Path) -> Result<(), String> {
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let _file = opts
+        .open(path)
+        .map_err(|e| format!("Failed creating private file {}: {e}", path.display()))?;
+    chmod_0600(path);
+    Ok(())
+}
+
+fn write_file_atomic_0600(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = path.with_extension("json.tmp");
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&tmp)
+        .map_err(|e| format!("Failed creating temp meta file: {e}"))?;
+    f.write_all(bytes)
+        .map_err(|e| format!("Failed writing temp meta file: {e}"))?;
+    f.sync_all()
+        .map_err(|e| format!("Failed syncing temp meta file: {e}"))?;
+    drop(f);
+    chmod_0600(&tmp);
+    fs::rename(&tmp, path).map_err(|e| format!("Failed replacing keystore meta: {e}"))?;
+    chmod_0600(path);
+    Ok(())
+}
+
+fn harden_wal_perms(data_dir: &Path) {
+    for suffix in [DB_FILENAME, "pager.db-wal", "pager.db-shm"] {
+        let p = data_dir.join(suffix);
+        if p.exists() {
+            chmod_0600(&p);
+        }
+    }
+}
+
 fn seal(key: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
     let nonce = random_bytes_vec(AES256GCM_NONCE_LEN)?;
     let ct = aead_encrypt(key, &nonce, plaintext, aad)?;
@@ -172,16 +234,16 @@ fn seal(key: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String>
     Ok(out)
 }
 
-fn open_sealed(key: &[u8; 32], aad: &[u8], blob: &[u8]) -> Result<Vec<u8>, String> {
+fn open_sealed(key: &[u8; 32], aad: &[u8], blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
     if blob.len() < AES256GCM_NONCE_LEN + 16 {
         return Err("Encrypted keystore blob truncated".into());
     }
-    aead_decrypt(
+    Ok(Zeroizing::new(aead_decrypt(
         key,
         &blob[..AES256GCM_NONCE_LEN],
         &blob[AES256GCM_NONCE_LEN..],
         aad,
-    )
+    )?))
 }
 
 fn derive_local_kek(
@@ -292,11 +354,12 @@ fn build_aad(prefix: &[u8], parts: &[&str]) -> Vec<u8> {
 
 impl StoreInner {
     pub fn open(data_dir: PathBuf, use_os_keyring: bool) -> Result<Self, String> {
-        fs::create_dir_all(&data_dir).map_err(|e| format!("Failed creating data dir: {e}"))?;
+        ensure_private_dir(&data_dir)?;
         let db_path = data_dir.join(DB_FILENAME);
+        create_file_0600_if_missing(&db_path)?;
         let conn = Connection::open(&db_path).map_err(|e| format!("SQLite open failed: {e}"))?;
-        chmod_0600(&db_path);
         init_schema(&conn)?;
+        harden_wal_perms(&data_dir);
 
         let meta_path = data_dir.join(META_FILENAME);
         let meta_exists = meta_path.is_file();
@@ -321,7 +384,7 @@ impl StoreInner {
                             master_key = Some(k);
                         } else if !meta_exists {
                             // First launch with healthy OS keyring: initialize transparently.
-                            let raw = random_bytes_vec(32)?;
+                            let raw = Zeroizing::new(random_bytes_vec(32)?);
                             let mut fresh = Zeroizing::new([0u8; 32]);
                             fresh.copy_from_slice(&raw);
                             if let Err(err) = keyring_write(&fresh) {
@@ -373,9 +436,7 @@ impl StoreInner {
         let meta_path = self.data_dir.join(META_FILENAME);
         let raw = serde_json::to_string_pretty(&self.meta)
             .map_err(|e| format!("Failed serializing keystore meta: {e}"))?;
-        fs::write(&meta_path, raw).map_err(|e| format!("Failed writing keystore meta: {e}"))?;
-        chmod_0600(&meta_path);
-        Ok(())
+        write_file_atomic_0600(&meta_path, raw.as_bytes())
     }
 
     fn require_key(&self) -> Result<&[u8; 32], String> {
@@ -405,6 +466,7 @@ impl StoreInner {
         }
     }
 
+    #[allow(dead_code)]
     pub fn setup_passphrase(&mut self, passphrase: &str) -> Result<KeystoreStatusDto, String> {
         if passphrase.chars().count() < 8 {
             return Err("Master passphrase must be at least 8 characters".into());
@@ -417,7 +479,7 @@ impl StoreInner {
             LOCAL_ARGON2_TIME,
             LOCAL_ARGON2_PAR,
         )?;
-        let raw_mk = random_bytes_vec(32)?;
+        let raw_mk = Zeroizing::new(random_bytes_vec(32)?);
         let mut mk = Zeroizing::new([0u8; 32]);
         mk.copy_from_slice(&raw_mk);
         let wrapped = seal(&kek, AAD_KEY_WRAP, mk.as_ref())?;
@@ -436,6 +498,7 @@ impl StoreInner {
         Ok(self.status())
     }
 
+    #[allow(dead_code)]
     pub fn unlock_passphrase(&mut self, passphrase: &str) -> Result<KeystoreStatusDto, String> {
         if self.meta.mode != UnlockMode::MasterPassphrase {
             return Err("Keystore is not in master_passphrase mode".into());
@@ -461,10 +524,8 @@ impl StoreInner {
             self.meta.kdf_time_cost,
             self.meta.kdf_parallelism,
         )?;
-        let plain = Zeroizing::new(
-            open_sealed(&kek, AAD_KEY_WRAP, &wrapped)
-                .map_err(|_| "Invalid master passphrase".to_string())?,
-        );
+        let plain = open_sealed(&kek, AAD_KEY_WRAP, &wrapped)
+            .map_err(|_| "Invalid master passphrase".to_string())?;
         if plain.len() != 32 {
             return Err("Unwrapped master key length mismatch".into());
         }
@@ -475,6 +536,7 @@ impl StoreInner {
         Ok(self.status())
     }
 
+    #[allow(dead_code)]
     pub fn switch_to_passphrase(&mut self, passphrase: &str) -> Result<KeystoreStatusDto, String> {
         if passphrase.chars().count() < 8 {
             return Err("Master passphrase must be at least 8 characters".into());
@@ -573,7 +635,7 @@ impl StoreInner {
                 item.map_err(|e| e.to_string())?;
             let aad = build_aad(AAD_ACCOUNT_PREFIX, &[&account_key]);
             let pt = open_sealed(key, &aad, &ct)?;
-            let payload_json = String::from_utf8(pt).map_err(|e| e.to_string())?;
+            let payload_json = String::from_utf8(pt.to_vec()).map_err(|e| e.to_string())?;
             out.push(AccountSummaryDto {
                 account_key,
                 server_url,
@@ -612,7 +674,7 @@ impl StoreInner {
             Some(ct) => {
                 let aad = build_aad(AAD_PIN_PREFIX, &[pin_key]);
                 let pt = open_sealed(key, &aad, &ct)?;
-                Ok(Some(String::from_utf8(pt).map_err(|e| e.to_string())?))
+                Ok(Some(String::from_utf8(pt.to_vec()).map_err(|e| e.to_string())?))
             }
             None => Ok(None),
         }
@@ -646,7 +708,7 @@ impl StoreInner {
             let (pk, ct) = item.map_err(|e| e.to_string())?;
             let aad = build_aad(AAD_PIN_PREFIX, &[&pk]);
             let pt = open_sealed(key, &aad, &ct)?;
-            map.insert(pk, String::from_utf8(pt).map_err(|e| e.to_string())?);
+            map.insert(pk, String::from_utf8(pt.to_vec()).map_err(|e| e.to_string())?);
         }
         Ok(map)
     }
@@ -681,7 +743,7 @@ impl StoreInner {
             let pt = open_sealed(key, &aad, &ct)?;
             out.push(MetaContactDto {
                 id,
-                payload_json: String::from_utf8(pt).map_err(|e| e.to_string())?,
+                payload_json: String::from_utf8(pt.to_vec()).map_err(|e| e.to_string())?,
             });
         }
         Ok(out)
@@ -755,6 +817,7 @@ impl StoreInner {
             .map_err(|e| e.to_string())?;
         }
         tx.commit().map_err(|e| e.to_string())?;
+        harden_wal_perms(&self.data_dir);
         Ok(())
     }
 
@@ -872,15 +935,22 @@ pub fn init_store_for_app(app: &AppHandle, state: &StoreState) -> Result<(), Str
     Ok(())
 }
 
-fn with_store<T, F>(state: &State<'_, StoreState>, f: F) -> Result<T, String>
+fn with_store_arc<T, F>(store_arc: &Arc<Mutex<Option<StoreInner>>>, f: F) -> Result<T, String>
 where
     F: FnOnce(&mut StoreInner) -> Result<T, String>,
 {
-    let mut guard = state.0.lock().map_err(|_| "Store lock poisoned")?;
+    let mut guard = store_arc.lock().map_err(|_| "Store lock poisoned")?;
     let inner = guard
         .as_mut()
         .ok_or_else(|| "Store not initialized".to_string())?;
     f(inner)
+}
+
+fn with_store<T, F>(state: &State<'_, StoreState>, f: F) -> Result<T, String>
+where
+    F: FnOnce(&mut StoreInner) -> Result<T, String>,
+{
+    with_store_arc(&state.0, f)
 }
 
 #[tauri::command]
@@ -889,43 +959,176 @@ pub fn store_status(state: State<'_, StoreState>) -> Result<KeystoreStatusDto, S
 }
 
 #[tauri::command]
-pub fn store_setup_passphrase(
+pub async fn store_setup_passphrase(
+    window: tauri::WebviewWindow,
     state: State<'_, StoreState>,
     passphrase: String,
 ) -> Result<KeystoreStatusDto, String> {
-    with_store(&state, |s| s.setup_passphrase(&passphrase))
+    crate::require_main_window(&window)?;
+    let pass = Zeroizing::new(passphrase);
+    if pass.chars().count() < 8 {
+        return Err("Master passphrase must be at least 8 characters".into());
+    }
+    // Derive Argon2id KEK outside the store mutex so read-only queries are never blocked.
+    let (meta, mk) = tokio::task::spawn_blocking(move || -> Result<(KeystoreMeta, Zeroizing<[u8; 32]>), String> {
+        let salt = random_bytes_vec(16)?;
+        let kek = derive_local_kek(
+            &pass,
+            &salt,
+            LOCAL_ARGON2_MEM_KIB,
+            LOCAL_ARGON2_TIME,
+            LOCAL_ARGON2_PAR,
+        )?;
+        let raw_mk = Zeroizing::new(random_bytes_vec(32)?);
+        let mut mk = Zeroizing::new([0u8; 32]);
+        mk.copy_from_slice(&raw_mk);
+        let wrapped = seal(&kek, AAD_KEY_WRAP, mk.as_ref())?;
+        Ok((
+            KeystoreMeta {
+                version: 1,
+                mode: UnlockMode::MasterPassphrase,
+                kdf_salt_b64: Some(B64.encode(&salt)),
+                kdf_memory_kib: LOCAL_ARGON2_MEM_KIB,
+                kdf_time_cost: LOCAL_ARGON2_TIME,
+                kdf_parallelism: LOCAL_ARGON2_PAR,
+                wrapped_master_key_b64: Some(B64.encode(&wrapped)),
+            },
+            mk,
+        ))
+    })
+    .await
+    .map_err(|e| format!("Keystore setup task failed: {e}"))??;
+
+    with_store(&state, |s| {
+        s.meta = meta;
+        s.save_meta()?;
+        s.master_key = Some(mk);
+        s.auto_unlock_error = None;
+        Ok(s.status())
+    })
 }
 
 #[tauri::command]
-pub fn store_unlock_passphrase(
+pub async fn store_unlock_passphrase(
+    window: tauri::WebviewWindow,
     state: State<'_, StoreState>,
     passphrase: String,
 ) -> Result<KeystoreStatusDto, String> {
-    with_store(&state, |s| s.unlock_passphrase(&passphrase))
+    crate::require_main_window(&window)?;
+    let pass = Zeroizing::new(passphrase);
+    let meta_snapshot = with_store(&state, |s| {
+        if s.meta.mode != UnlockMode::MasterPassphrase {
+            return Err("Keystore is not in master_passphrase mode".into());
+        }
+        Ok(s.meta.clone())
+    })?;
+
+    // Derive Argon2id KEK & unwrap outside the store mutex.
+    let mk = tokio::task::spawn_blocking(move || -> Result<Zeroizing<[u8; 32]>, String> {
+        let salt_b64 = meta_snapshot.kdf_salt_b64.as_deref().ok_or("Missing keystore salt")?;
+        let wrapped_b64 = meta_snapshot
+            .wrapped_master_key_b64
+            .as_deref()
+            .ok_or("Missing wrapped master key")?;
+        let salt = B64.decode(salt_b64).map_err(|_| "Corrupt salt")?;
+        let wrapped = B64.decode(wrapped_b64).map_err(|_| "Corrupt wrapped master key")?;
+        let kek = derive_local_kek(
+            &pass,
+            &salt,
+            meta_snapshot.kdf_memory_kib,
+            meta_snapshot.kdf_time_cost,
+            meta_snapshot.kdf_parallelism,
+        )?;
+        let plain = open_sealed(&kek, AAD_KEY_WRAP, &wrapped)
+            .map_err(|_| "Invalid master passphrase".to_string())?;
+        if plain.len() != 32 {
+            return Err("Unwrapped master key length mismatch".into());
+        }
+        let mut mk = Zeroizing::new([0u8; 32]);
+        mk.copy_from_slice(&plain);
+        Ok(mk)
+    })
+    .await
+    .map_err(|e| format!("Keystore unlock task failed: {e}"))??;
+
+    with_store(&state, |s| {
+        s.master_key = Some(mk);
+        s.auto_unlock_error = None;
+        Ok(s.status())
+    })
 }
 
 #[tauri::command]
-pub fn store_switch_to_passphrase(
+pub async fn store_switch_to_passphrase(
+    window: tauri::WebviewWindow,
     state: State<'_, StoreState>,
     passphrase: String,
 ) -> Result<KeystoreStatusDto, String> {
-    with_store(&state, |s| s.switch_to_passphrase(&passphrase))
+    crate::require_main_window(&window)?;
+    let pass = Zeroizing::new(passphrase);
+    if pass.chars().count() < 8 {
+        return Err("Master passphrase must be at least 8 characters".into());
+    }
+    let mk_copy = with_store(&state, |s| Ok(Zeroizing::new(*s.require_key()?)))?;
+
+    let (meta, mk_back) = tokio::task::spawn_blocking(move || -> Result<(KeystoreMeta, Zeroizing<[u8; 32]>), String> {
+        let salt = random_bytes_vec(16)?;
+        let kek = derive_local_kek(
+            &pass,
+            &salt,
+            LOCAL_ARGON2_MEM_KIB,
+            LOCAL_ARGON2_TIME,
+            LOCAL_ARGON2_PAR,
+        )?;
+        let wrapped = seal(&kek, AAD_KEY_WRAP, mk_copy.as_ref())?;
+        Ok((
+            KeystoreMeta {
+                version: 1,
+                mode: UnlockMode::MasterPassphrase,
+                kdf_salt_b64: Some(B64.encode(&salt)),
+                kdf_memory_kib: LOCAL_ARGON2_MEM_KIB,
+                kdf_time_cost: LOCAL_ARGON2_TIME,
+                kdf_parallelism: LOCAL_ARGON2_PAR,
+                wrapped_master_key_b64: Some(B64.encode(&wrapped)),
+            },
+            mk_copy,
+        ))
+    })
+    .await
+    .map_err(|e| format!("Keystore rewrap task failed: {e}"))??;
+
+    with_store(&state, |s| {
+        s.meta = meta;
+        s.save_meta()?;
+        if s.use_os_keyring {
+            keyring_delete();
+        }
+        s.master_key = Some(mk_back);
+        Ok(s.status())
+    })
 }
 
 #[tauri::command]
 pub fn store_switch_to_os_keyring(
+    window: tauri::WebviewWindow,
     state: State<'_, StoreState>,
 ) -> Result<KeystoreStatusDto, String> {
+    crate::require_main_window(&window)?;
     with_store(&state, |s| s.switch_to_os_keyring())
 }
 
 #[tauri::command]
-pub fn store_lock(state: State<'_, StoreState>) -> Result<KeystoreStatusDto, String> {
+pub fn store_lock(
+    window: tauri::WebviewWindow,
+    state: State<'_, StoreState>,
+) -> Result<KeystoreStatusDto, String> {
+    crate::require_main_window(&window)?;
     with_store(&state, |s| Ok(s.lock()))
 }
 
 #[tauri::command]
 pub fn store_upsert_account(
+    window: tauri::WebviewWindow,
     state: State<'_, StoreState>,
     account_key: String,
     server_url: String,
@@ -933,61 +1136,88 @@ pub fn store_upsert_account(
     enabled: bool,
     payload_json: String,
 ) -> Result<(), String> {
+    crate::require_main_window(&window)?;
     with_store(&state, |s| {
         s.upsert_account(&account_key, &server_url, &username, enabled, &payload_json)
     })
 }
 
 #[tauri::command]
-pub fn store_list_accounts(state: State<'_, StoreState>) -> Result<Vec<AccountSummaryDto>, String> {
+pub fn store_list_accounts(
+    window: tauri::WebviewWindow,
+    state: State<'_, StoreState>,
+) -> Result<Vec<AccountSummaryDto>, String> {
+    crate::require_main_window(&window)?;
     with_store(&state, |s| s.list_accounts())
 }
 
 #[tauri::command]
 pub fn store_delete_account(
+    window: tauri::WebviewWindow,
     state: State<'_, StoreState>,
     account_key: String,
 ) -> Result<(), String> {
+    crate::require_main_window(&window)?;
     with_store(&state, |s| s.delete_account(&account_key))
 }
 
 #[tauri::command]
-pub fn store_get_pin(state: State<'_, StoreState>, pin_key: String) -> Result<Option<String>, String> {
+pub fn store_get_pin(
+    window: tauri::WebviewWindow,
+    state: State<'_, StoreState>,
+    pin_key: String,
+) -> Result<Option<String>, String> {
+    crate::require_main_window(&window)?;
     with_store(&state, |s| s.get_pin(&pin_key))
 }
 
 #[tauri::command]
 pub fn store_set_pin(
+    window: tauri::WebviewWindow,
     state: State<'_, StoreState>,
     pin_key: String,
     fingerprint: String,
 ) -> Result<(), String> {
+    crate::require_main_window(&window)?;
     with_store(&state, |s| s.set_pin(&pin_key, &fingerprint))
 }
 
 #[tauri::command]
-pub fn store_list_pins(state: State<'_, StoreState>) -> Result<HashMap<String, String>, String> {
+pub fn store_list_pins(
+    window: tauri::WebviewWindow,
+    state: State<'_, StoreState>,
+) -> Result<HashMap<String, String>, String> {
+    crate::require_main_window(&window)?;
     with_store(&state, |s| s.list_pins())
 }
 
 #[tauri::command]
 pub fn store_upsert_meta_contact(
+    window: tauri::WebviewWindow,
     state: State<'_, StoreState>,
     id: String,
     payload_json: String,
 ) -> Result<(), String> {
+    crate::require_main_window(&window)?;
     with_store(&state, |s| s.upsert_meta_contact(&id, &payload_json))
 }
 
 #[tauri::command]
 pub fn store_list_meta_contacts(
+    window: tauri::WebviewWindow,
     state: State<'_, StoreState>,
 ) -> Result<Vec<MetaContactDto>, String> {
+    crate::require_main_window(&window)?;
     with_store(&state, |s| s.list_meta_contacts())
 }
 
 #[tauri::command]
-pub fn store_delete_meta_contact(state: State<'_, StoreState>, id: String) -> Result<(), String> {
+pub fn store_delete_meta_contact(
+    window: tauri::WebviewWindow,
+    state: State<'_, StoreState>,
+    id: String,
+) -> Result<(), String> {
+    crate::require_main_window(&window)?;
     with_store(&state, |s| s.delete_meta_contact(&id))
 }
 
@@ -1001,49 +1231,64 @@ pub fn store_get_preference(
 
 #[tauri::command]
 pub fn store_set_preference(
+    window: tauri::WebviewWindow,
     state: State<'_, StoreState>,
     pref_key: String,
     value_json: String,
 ) -> Result<(), String> {
+    crate::require_main_window(&window)?;
     with_store(&state, |s| s.set_preference(&pref_key, &value_json))
 }
 
 #[tauri::command]
-pub fn store_upsert_messages(
+pub async fn store_upsert_messages(
+    window: tauri::WebviewWindow,
     state: State<'_, StoreState>,
     messages: Vec<CachedMessageDto>,
     max_per_conv: Option<i64>,
 ) -> Result<(), String> {
-    with_store(&state, |s| s.upsert_messages(&messages, max_per_conv))
+    crate::require_main_window(&window)?;
+    let store_arc = Arc::clone(&state.0);
+    tokio::task::spawn_blocking(move || with_store_arc(&store_arc, |s| s.upsert_messages(&messages, max_per_conv)))
+        .await
+        .map_err(|e| format!("Store upsert task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn store_list_messages(
+pub async fn store_list_messages(
     state: State<'_, StoreState>,
     account_key: String,
     channel_id: String,
     limit: i64,
 ) -> Result<Vec<CachedMessageDto>, String> {
-    with_store(&state, |s| s.list_messages(&account_key, &channel_id, limit))
+    let store_arc = Arc::clone(&state.0);
+    tokio::task::spawn_blocking(move || with_store_arc(&store_arc, |s| s.list_messages(&account_key, &channel_id, limit)))
+        .await
+        .map_err(|e| format!("Store list task failed: {e}"))?
 }
 
 #[tauri::command]
 pub fn store_delete_cached_message(
+    window: tauri::WebviewWindow,
     state: State<'_, StoreState>,
     account_key: String,
     channel_id: String,
     message_id: String,
 ) -> Result<(), String> {
+    crate::require_main_window(&window)?;
     with_store(&state, |s| s.delete_cached_message(&account_key, &channel_id, &message_id))
 }
 
 #[tauri::command]
-pub fn store_search_messages(
+pub async fn store_search_messages(
     state: State<'_, StoreState>,
     query: String,
     limit: Option<usize>,
 ) -> Result<Vec<SearchHitDto>, String> {
-    with_store(&state, |s| s.search_messages(&query, limit.unwrap_or(50)))
+    let store_arc = Arc::clone(&state.0);
+    tokio::task::spawn_blocking(move || with_store_arc(&store_arc, |s| s.search_messages(&query, limit.unwrap_or(50))))
+        .await
+        .map_err(|e| format!("Store search task failed: {e}"))?
 }
 
 #[cfg(test)]
@@ -1131,6 +1376,29 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].message_id, "m-0515");
 
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enforces_private_unix_permissions_on_dir_db_meta_and_wal() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("perms");
+        let mut s = StoreInner::open(dir.clone(), false).unwrap();
+        s.setup_passphrase("correct horse battery staple").unwrap();
+        s.upsert_account("https://fam.example|alice", "https://fam.example", "alice", true, "{}")
+            .unwrap();
+
+        let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "data_dir must be 0700");
+
+        for fname in [DB_FILENAME, META_FILENAME, "pager.db-wal", "pager.db-shm"] {
+            let p = dir.join(fname);
+            if p.exists() {
+                let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode & 0o077, 0, "{fname} must not be group/world accessible (got {mode:o})");
+            }
+        }
         let _ = fs::remove_dir_all(dir);
     }
 }

@@ -20,7 +20,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384};
 use subtle::ConstantTimeEq;
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
+
+const MAX_PQC_SMALL_BYTES: usize = 256 * 1024;
+const MAX_PQC_BLOB_BYTES: usize = 64 * 1024 * 1024;
 
 pub const X25519_PUB_LEN: usize = 32;
 pub const X25519_PRIV_LEN: usize = 32;
@@ -86,8 +89,27 @@ fn b64_enc(data: &[u8]) -> String {
     B64.encode(data)
 }
 
+fn b64_dec_capped(s: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let trimmed = s.trim();
+    // Pre-flight encoded length check avoids allocating unbounded buffers for malicious inputs.
+    let max_b64_len = (max_bytes / 3).saturating_add(2).saturating_mul(4);
+    if trimmed.len() > max_b64_len {
+        return Err(format!("Base64 input exceeds {max_bytes} byte cap"));
+    }
+    let decoded = B64.decode(trimmed).map_err(|e| format!("Invalid base64: {e}"))?;
+    if decoded.len() > max_bytes {
+        return Err(format!("Decoded payload exceeds {max_bytes} byte cap"));
+    }
+    Ok(decoded)
+}
+
+fn b64_dec_secret(s: &str, max_bytes: usize) -> Result<Zeroizing<Vec<u8>>, String> {
+    Ok(Zeroizing::new(b64_dec_capped(s, max_bytes)?))
+}
+
+#[cfg(test)]
 fn b64_dec(s: &str) -> Result<Vec<u8>, String> {
-    B64.decode(s.trim()).map_err(|e| format!("Invalid base64: {e}"))
+    b64_dec_capped(s, MAX_PQC_BLOB_BYTES)
 }
 
 pub fn random_bytes_vec(len: usize) -> Result<Vec<u8>, String> {
@@ -170,9 +192,9 @@ fn parse_mlkem_priv(raw: &[u8]) -> Result<ml_kem_768::DecapsKey, String> {
 }
 
 pub fn kem_keygen() -> Result<(Vec<u8>, Vec<u8>), String> {
-    let mut x_bytes = [0u8; 32];
-    getrandom::getrandom(&mut x_bytes).map_err(|e| e.to_string())?;
-    let x_priv = X25519Secret::from(x_bytes);
+    let mut x_bytes = Zeroizing::new([0u8; 32]);
+    getrandom::getrandom(x_bytes.as_mut()).map_err(|e| e.to_string())?;
+    let x_priv = X25519Secret::from(*x_bytes);
     let x_pub = X25519Public::from(&x_priv);
     let (ek, dk) = ml_kem_768::KG::try_keygen().map_err(|e| format!("ML-KEM keygen: {e}"))?;
 
@@ -183,7 +205,6 @@ pub fn kem_keygen() -> Result<(Vec<u8>, Vec<u8>), String> {
     let mut priv_out = Vec::with_capacity(HYBRID_KEM_PRIV_LEN);
     priv_out.extend_from_slice(x_priv.as_bytes());
     priv_out.extend_from_slice(&dk.into_bytes());
-    x_bytes.zeroize();
     Ok((pub_out, priv_out))
 }
 
@@ -222,7 +243,7 @@ fn combine_kem_secrets(
     if bool::from(x_ss.ct_eq(&[0u8; 32])) {
         return Err("Rejected all-zero X25519 shared secret (RFC 7748 Section 6.1)".into());
     }
-    let mut ikm = Vec::with_capacity(64);
+    let mut ikm = Zeroizing::new(Vec::with_capacity(64));
     ikm.extend_from_slice(x_ss);
     ikm.extend_from_slice(ml_ss);
 
@@ -230,9 +251,7 @@ fn combine_kem_secrets(
     info.extend_from_slice(kem_ct);
     info.extend_from_slice(recipient_pub);
 
-    let out = hkdf_sha384(&ikm, KEM_HKDF_SALT, &info, 32);
-    ikm.zeroize();
-    out
+    hkdf_sha384(&ikm, KEM_HKDF_SALT, &info, 32)
 }
 
 pub fn kem_encapsulate(recipient_pub: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
@@ -245,16 +264,15 @@ pub fn kem_encapsulate(recipient_pub: &[u8]) -> Result<(Vec<u8>, Vec<u8>), Strin
     let ek = ml_kem_768::EncapsKey::try_from_bytes(ml_pub_arr)
         .map_err(|e| format!("Invalid ML-KEM-768 public key: {e}"))?;
 
-    let mut eph_bytes = [0u8; 32];
-    getrandom::getrandom(&mut eph_bytes).map_err(|e| e.to_string())?;
-    let eph_priv = X25519Secret::from(eph_bytes);
+    let mut eph_bytes = Zeroizing::new([0u8; 32]);
+    getrandom::getrandom(eph_bytes.as_mut()).map_err(|e| e.to_string())?;
+    let eph_priv = X25519Secret::from(*eph_bytes);
     let eph_pub = X25519Public::from(&eph_priv);
     let x_ss = eph_priv.diffie_hellman(&x_recip);
-    eph_bytes.zeroize();
 
     let (ml_ss, ml_ct) = ek.try_encaps().map_err(|e| format!("ML-KEM encaps failed: {e}"))?;
     let ml_ct_bytes = ml_ct.into_bytes();
-    let ml_ss_bytes = ml_ss.into_bytes();
+    let ml_ss_bytes = Zeroizing::new(ml_ss.into_bytes());
 
     let mut ct_out = Vec::with_capacity(HYBRID_KEM_CT_LEN);
     ct_out.extend_from_slice(eph_pub.as_bytes());
@@ -289,7 +307,7 @@ pub fn kem_decapsulate(recipient_priv: &[u8], kem_ct: &[u8]) -> Result<Vec<u8>, 
     let ml_ct = ml_kem_768::CipherText::try_from_bytes(ml_ct_arr)
         .map_err(|e| format!("Invalid ML-KEM-768 ciphertext: {e}"))?;
     let ml_ss = dk.try_decaps(&ml_ct).map_err(|e| format!("ML-KEM decaps failed: {e}"))?;
-    let ml_ss_bytes = ml_ss.into_bytes();
+    let ml_ss_bytes = Zeroizing::new(ml_ss.into_bytes());
 
     combine_kem_secrets(
         x_ss.as_bytes(),
@@ -318,8 +336,8 @@ fn parse_mldsa_priv(raw: &[u8]) -> Result<ml_dsa_65::PrivateKey, String> {
 }
 
 pub fn sig_keygen() -> Result<(Vec<u8>, Vec<u8>), String> {
-    let mut ed_bytes = [0u8; 32];
-    getrandom::getrandom(&mut ed_bytes).map_err(|e| e.to_string())?;
+    let mut ed_bytes = Zeroizing::new([0u8; 32]);
+    getrandom::getrandom(ed_bytes.as_mut()).map_err(|e| e.to_string())?;
     let ed_priv = SigningKey::from_bytes(&ed_bytes);
     let ed_pub = ed_priv.verifying_key();
     let (ml_pub, ml_priv) = ml_dsa_65::KG::try_keygen().map_err(|e| format!("ML-DSA keygen: {e}"))?;
@@ -331,7 +349,6 @@ pub fn sig_keygen() -> Result<(Vec<u8>, Vec<u8>), String> {
     let mut priv_out = Vec::with_capacity(HYBRID_SIG_PRIV_LEN);
     priv_out.extend_from_slice(ed_priv.as_bytes());
     priv_out.extend_from_slice(&ml_priv.into_bytes());
-    ed_bytes.zeroize();
     Ok((pub_out, priv_out))
 }
 
@@ -406,7 +423,7 @@ fn argon2_derive(
     memory_kib: u32,
     time_cost: u32,
     parallelism: u32,
-) -> Result<[u8; 32], String> {
+) -> Result<Zeroizing<[u8; 32]>, String> {
     if !(65536..=1_048_576).contains(&memory_kib)
         || !(3..=20).contains(&time_cost)
         || !(1..=16).contains(&parallelism)
@@ -416,8 +433,8 @@ fn argon2_derive(
     let params = Params::new(memory_kib, time_cost, parallelism, Some(ARGON2_HASH_LEN))
         .map_err(|e| format!("Argon2id params error: {e}"))?;
     let a2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut out = [0u8; 32];
-    a2.hash_password_into(secret, salt, &mut out)
+    let mut out = Zeroizing::new([0u8; 32]);
+    a2.hash_password_into(secret, salt, out.as_mut())
         .map_err(|e| format!("Argon2id failed: {e}"))?;
     Ok(out)
 }
@@ -631,166 +648,257 @@ pub struct KdfParamsDto {
 }
 
 #[tauri::command]
-pub fn pqc_random_bytes(length: usize) -> Result<String, String> {
-    Ok(b64_enc(&random_bytes_vec(length)?))
+pub fn pqc_random_bytes(window: tauri::WebviewWindow, length: usize) -> Result<String, String> {
+    crate::require_main_window(&window)?;
+    let bytes = Zeroizing::new(random_bytes_vec(length)?);
+    Ok(b64_enc(&bytes))
 }
 
 #[tauri::command]
-pub fn pqc_sha256(data_b64: String) -> Result<String, String> {
-    Ok(b64_enc(&sha256_bytes(&b64_dec(&data_b64)?)))
+pub async fn pqc_sha256(window: tauri::WebviewWindow, data_b64: String) -> Result<String, String> {
+    crate::require_main_window(&window)?;
+    tokio::task::spawn_blocking(move || {
+        Ok(b64_enc(&sha256_bytes(&b64_dec_capped(&data_b64, MAX_PQC_BLOB_BYTES)?)))
+    })
+    .await
+    .map_err(|e| format!("Crypto task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn pqc_sha384(data_b64: String) -> Result<String, String> {
-    Ok(b64_enc(&sha384_bytes(&b64_dec(&data_b64)?)))
+pub async fn pqc_sha384(window: tauri::WebviewWindow, data_b64: String) -> Result<String, String> {
+    crate::require_main_window(&window)?;
+    tokio::task::spawn_blocking(move || {
+        Ok(b64_enc(&sha384_bytes(&b64_dec_capped(&data_b64, MAX_PQC_BLOB_BYTES)?)))
+    })
+    .await
+    .map_err(|e| format!("Crypto task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn pqc_aead_encrypt(key_b64: String, nonce_b64: String, plaintext_b64: String, aad_b64: String) -> Result<String, String> {
-    let ct = aead_encrypt(&b64_dec(&key_b64)?, &b64_dec(&nonce_b64)?, &b64_dec(&plaintext_b64)?, &b64_dec(&aad_b64)?)?;
+pub fn pqc_aead_encrypt(
+    window: tauri::WebviewWindow,
+    key_b64: String,
+    nonce_b64: String,
+    plaintext_b64: String,
+    aad_b64: String,
+) -> Result<String, String> {
+    crate::require_main_window(&window)?;
+    let key = b64_dec_secret(&key_b64, 64)?;
+    let nonce = b64_dec_capped(&nonce_b64, 64)?;
+    let pt = b64_dec_secret(&plaintext_b64, MAX_PQC_BLOB_BYTES)?;
+    let aad = b64_dec_capped(&aad_b64, MAX_PQC_SMALL_BYTES)?;
+    let ct = aead_encrypt(&key, &nonce, &pt, &aad)?;
     Ok(b64_enc(&ct))
 }
 
 #[tauri::command]
-pub fn pqc_aead_decrypt(key_b64: String, nonce_b64: String, ciphertext_b64: String, aad_b64: String) -> Result<String, String> {
-    let pt = aead_decrypt(&b64_dec(&key_b64)?, &b64_dec(&nonce_b64)?, &b64_dec(&ciphertext_b64)?, &b64_dec(&aad_b64)?)?;
+pub fn pqc_aead_decrypt(
+    window: tauri::WebviewWindow,
+    key_b64: String,
+    nonce_b64: String,
+    ciphertext_b64: String,
+    aad_b64: String,
+) -> Result<String, String> {
+    crate::require_main_window(&window)?;
+    let key = b64_dec_secret(&key_b64, 64)?;
+    let nonce = b64_dec_capped(&nonce_b64, 64)?;
+    let ct = b64_dec_capped(&ciphertext_b64, MAX_PQC_BLOB_BYTES)?;
+    let aad = b64_dec_capped(&aad_b64, MAX_PQC_SMALL_BYTES)?;
+    let pt = Zeroizing::new(aead_decrypt(&key, &nonce, &ct, &aad)?);
     Ok(b64_enc(&pt))
 }
 
 #[tauri::command]
-pub fn pqc_sig_keygen() -> Result<KeypairDto, String> {
-    let (p, mut s) = sig_keygen()?;
-    let dto = KeypairDto { public_key_b64: b64_enc(&p), private_key_b64: b64_enc(&s) };
-    s.zeroize();
-    Ok(dto)
+pub async fn pqc_sig_keygen(window: tauri::WebviewWindow) -> Result<KeypairDto, String> {
+    crate::require_main_window(&window)?;
+    tokio::task::spawn_blocking(|| {
+        let (p, s) = sig_keygen()?;
+        let s = Zeroizing::new(s);
+        Ok(KeypairDto { public_key_b64: b64_enc(&p), private_key_b64: b64_enc(&s) })
+    })
+    .await
+    .map_err(|e| format!("Crypto task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn pqc_sig_public_from_private(priv_b64: String) -> Result<String, String> {
-    let mut s = b64_dec(&priv_b64)?;
+pub fn pqc_sig_public_from_private(
+    window: tauri::WebviewWindow,
+    priv_b64: String,
+) -> Result<String, String> {
+    crate::require_main_window(&window)?;
+    let s = b64_dec_secret(&priv_b64, MAX_PQC_SMALL_BYTES)?;
     let p = sig_public_from_private(&s)?;
-    s.zeroize();
     Ok(b64_enc(&p))
 }
 
 #[tauri::command]
-pub fn pqc_kem_keygen() -> Result<KeypairDto, String> {
-    let (p, mut s) = kem_keygen()?;
-    let dto = KeypairDto { public_key_b64: b64_enc(&p), private_key_b64: b64_enc(&s) };
-    s.zeroize();
-    Ok(dto)
+pub async fn pqc_kem_keygen(window: tauri::WebviewWindow) -> Result<KeypairDto, String> {
+    crate::require_main_window(&window)?;
+    tokio::task::spawn_blocking(|| {
+        let (p, s) = kem_keygen()?;
+        let s = Zeroizing::new(s);
+        Ok(KeypairDto { public_key_b64: b64_enc(&p), private_key_b64: b64_enc(&s) })
+    })
+    .await
+    .map_err(|e| format!("Crypto task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn pqc_kem_public_from_private(priv_b64: String) -> Result<String, String> {
-    let mut s = b64_dec(&priv_b64)?;
+pub fn pqc_kem_public_from_private(
+    window: tauri::WebviewWindow,
+    priv_b64: String,
+) -> Result<String, String> {
+    crate::require_main_window(&window)?;
+    let s = b64_dec_secret(&priv_b64, MAX_PQC_SMALL_BYTES)?;
     let p = kem_public_from_private(&s)?;
-    s.zeroize();
     Ok(b64_enc(&p))
 }
 
 #[tauri::command]
-pub fn pqc_kem_encapsulate(pub_b64: String) -> Result<KemEncapDto, String> {
-    let (ct, mut ss) = kem_encapsulate(&b64_dec(&pub_b64)?)?;
-    let dto = KemEncapDto { ciphertext_b64: b64_enc(&ct), shared_secret_b64: b64_enc(&ss) };
-    ss.zeroize();
-    Ok(dto)
+pub fn pqc_kem_encapsulate(
+    window: tauri::WebviewWindow,
+    pub_b64: String,
+) -> Result<KemEncapDto, String> {
+    crate::require_main_window(&window)?;
+    let pub_b = b64_dec_capped(&pub_b64, MAX_PQC_SMALL_BYTES)?;
+    let (ct, ss) = kem_encapsulate(&pub_b)?;
+    let ss = Zeroizing::new(ss);
+    Ok(KemEncapDto { ciphertext_b64: b64_enc(&ct), shared_secret_b64: b64_enc(&ss) })
 }
 
 #[tauri::command]
-pub fn pqc_kem_decapsulate(priv_b64: String, ct_b64: String) -> Result<String, String> {
-    let mut s = b64_dec(&priv_b64)?;
-    let mut ss = kem_decapsulate(&s, &b64_dec(&ct_b64)?)?;
-    let res = b64_enc(&ss);
-    s.zeroize();
-    ss.zeroize();
-    Ok(res)
+pub fn pqc_kem_decapsulate(
+    window: tauri::WebviewWindow,
+    priv_b64: String,
+    ct_b64: String,
+) -> Result<String, String> {
+    crate::require_main_window(&window)?;
+    let s = b64_dec_secret(&priv_b64, MAX_PQC_SMALL_BYTES)?;
+    let ct = b64_dec_capped(&ct_b64, MAX_PQC_SMALL_BYTES)?;
+    let ss = Zeroizing::new(kem_decapsulate(&s, &ct)?);
+    Ok(b64_enc(&ss))
 }
 
 #[tauri::command]
-pub fn pqc_hybrid_sign(priv_b64: String, domain_b64: String, message_b64: String) -> Result<String, String> {
-    let mut s = b64_dec(&priv_b64)?;
-    let sig = hybrid_sign(&s, &b64_dec(&domain_b64)?, &b64_dec(&message_b64)?)?;
-    s.zeroize();
+pub fn pqc_hybrid_sign(
+    window: tauri::WebviewWindow,
+    priv_b64: String,
+    domain_b64: String,
+    message_b64: String,
+) -> Result<String, String> {
+    crate::require_main_window(&window)?;
+    let s = b64_dec_secret(&priv_b64, MAX_PQC_SMALL_BYTES)?;
+    let domain = b64_dec_capped(&domain_b64, 4096)?;
+    let msg = b64_dec_capped(&message_b64, MAX_PQC_SMALL_BYTES)?;
+    let sig = hybrid_sign(&s, &domain, &msg)?;
     Ok(b64_enc(&sig))
 }
 
 #[tauri::command]
-pub fn pqc_hybrid_verify(pub_b64: String, domain_b64: String, message_b64: String, sig_b64: String) -> Result<bool, String> {
-    Ok(hybrid_verify(&b64_dec(&pub_b64)?, &b64_dec(&domain_b64)?, &b64_dec(&message_b64)?, &b64_dec(&sig_b64)?))
+pub fn pqc_hybrid_verify(
+    window: tauri::WebviewWindow,
+    pub_b64: String,
+    domain_b64: String,
+    message_b64: String,
+    sig_b64: String,
+) -> Result<bool, String> {
+    crate::require_main_window(&window)?;
+    let pub_b = b64_dec_capped(&pub_b64, MAX_PQC_SMALL_BYTES)?;
+    let domain = b64_dec_capped(&domain_b64, 4096)?;
+    let msg = b64_dec_capped(&message_b64, MAX_PQC_SMALL_BYTES)?;
+    let sig = b64_dec_capped(&sig_b64, MAX_PQC_SMALL_BYTES)?;
+    Ok(hybrid_verify(&pub_b, &domain, &msg, &sig))
 }
 
 #[tauri::command]
-pub async fn pqc_derive_password_keys(password_b64: String, salt_b64: String, params: Option<KdfParamsDto>) -> Result<DerivedKeysDto, String> {
+pub async fn pqc_derive_password_keys(
+    window: tauri::WebviewWindow,
+    password_b64: String,
+    salt_b64: String,
+    params: Option<KdfParamsDto>,
+) -> Result<DerivedKeysDto, String> {
+    crate::require_main_window(&window)?;
     tokio::task::spawn_blocking(move || {
-        let mut pw = b64_dec(&password_b64)?;
-        let salt = b64_dec(&salt_b64)?;
+        let pw = b64_dec_secret(&password_b64, 4096)?;
+        let salt = b64_dec_capped(&salt_b64, 256)?;
         let m = params.as_ref().and_then(|p| p.memory_kib).unwrap_or(ARGON2_MEMORY_KIB);
         let t = params.as_ref().and_then(|p| p.time_cost).unwrap_or(ARGON2_TIME_COST);
         let p = params.as_ref().and_then(|p| p.parallelism).unwrap_or(ARGON2_PARALLELISM);
-        let mut master = argon2_derive(&pw, &salt, m, t, p)?;
-        pw.zeroize();
-        let mut auth = hkdf_sha384(&master, &[], AUTH_SECRET_INFO, 32)?;
-        let mut vault = hkdf_sha384(&master, &[], VAULT_KEY_INFO, 32)?;
-        let dto = DerivedKeysDto {
-            master_b64: b64_enc(&master),
+        let master = argon2_derive(&pw, &salt, m, t, p)?;
+        let auth = Zeroizing::new(hkdf_sha384(&*master, &[], AUTH_SECRET_INFO, 32)?);
+        let vault = Zeroizing::new(hkdf_sha384(&*master, &[], VAULT_KEY_INFO, 32)?);
+        Ok(DerivedKeysDto {
+            master_b64: b64_enc(&*master),
             primary_secret_b64: b64_enc(&auth),
             vault_key_b64: b64_enc(&vault),
-        };
-        master.zeroize();
-        auth.zeroize();
-        vault.zeroize();
-        Ok(dto)
+        })
     })
     .await
     .map_err(|e| format!("KDF task failed: {e}"))?
 }
 
 #[tauri::command]
-pub async fn pqc_derive_recovery_keys(recovery_b64: String, salt_b64: String, params: Option<KdfParamsDto>) -> Result<DerivedKeysDto, String> {
+pub async fn pqc_derive_recovery_keys(
+    window: tauri::WebviewWindow,
+    recovery_b64: String,
+    salt_b64: String,
+    params: Option<KdfParamsDto>,
+) -> Result<DerivedKeysDto, String> {
+    crate::require_main_window(&window)?;
     tokio::task::spawn_blocking(move || {
-        let mut rk = b64_dec(&recovery_b64)?;
-        let salt = b64_dec(&salt_b64)?;
+        let rk = b64_dec_secret(&recovery_b64, 4096)?;
+        let salt = b64_dec_capped(&salt_b64, 256)?;
         let m = params.as_ref().and_then(|p| p.memory_kib).unwrap_or(ARGON2_MEMORY_KIB);
         let t = params.as_ref().and_then(|p| p.time_cost).unwrap_or(ARGON2_TIME_COST);
         let p = params.as_ref().and_then(|p| p.parallelism).unwrap_or(ARGON2_PARALLELISM);
-        let mut master = argon2_derive(&rk, &salt, m, t, p)?;
-        rk.zeroize();
-        let mut auth = hkdf_sha384(&master, &[], RECOVERY_AUTH_INFO, 32)?;
-        let mut vault = hkdf_sha384(&master, &[], RECOVERY_VAULT_INFO, 32)?;
-        let dto = DerivedKeysDto {
-            master_b64: b64_enc(&master),
+        let master = argon2_derive(&rk, &salt, m, t, p)?;
+        let auth = Zeroizing::new(hkdf_sha384(&*master, &[], RECOVERY_AUTH_INFO, 32)?);
+        let vault = Zeroizing::new(hkdf_sha384(&*master, &[], RECOVERY_VAULT_INFO, 32)?);
+        Ok(DerivedKeysDto {
+            master_b64: b64_enc(&*master),
             primary_secret_b64: b64_enc(&auth),
             vault_key_b64: b64_enc(&vault),
-        };
-        master.zeroize();
-        auth.zeroize();
-        vault.zeroize();
-        Ok(dto)
+        })
     })
     .await
     .map_err(|e| format!("Recovery KDF task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn pqc_sign_device_self_sig(ik_sig_priv_b64: String, device_id: String, ik_sig_pub_b64: String, dk_kem_pub_b64: String) -> Result<String, String> {
-    let mut s = b64_dec(&ik_sig_priv_b64)?;
-    let msg = build_device_self_sig_msg(&device_id, &b64_dec(&ik_sig_pub_b64)?, &b64_dec(&dk_kem_pub_b64)?)?;
+pub fn pqc_sign_device_self_sig(
+    window: tauri::WebviewWindow,
+    ik_sig_priv_b64: String,
+    device_id: String,
+    ik_sig_pub_b64: String,
+    dk_kem_pub_b64: String,
+) -> Result<String, String> {
+    crate::require_main_window(&window)?;
+    let s = b64_dec_secret(&ik_sig_priv_b64, MAX_PQC_SMALL_BYTES)?;
+    let ik_pub = b64_dec_capped(&ik_sig_pub_b64, MAX_PQC_SMALL_BYTES)?;
+    let dk_pub = b64_dec_capped(&dk_kem_pub_b64, MAX_PQC_SMALL_BYTES)?;
+    let msg = build_device_self_sig_msg(&device_id, &ik_pub, &dk_pub)?;
     let sig = hybrid_sign(&s, DEVICE_SELF_SIG_DOMAIN, &msg)?;
-    s.zeroize();
     Ok(b64_enc(&sig))
 }
 
 #[tauri::command]
-pub fn pqc_verify_device_self_sig(ik_sig_pub_b64: String, device_id: String, dk_kem_pub_b64: String, sig_b64: String) -> Result<bool, String> {
-    let pub_b = b64_dec(&ik_sig_pub_b64)?;
-    let msg = build_device_self_sig_msg(&device_id, &pub_b, &b64_dec(&dk_kem_pub_b64)?)?;
-    Ok(hybrid_verify(&pub_b, DEVICE_SELF_SIG_DOMAIN, &msg, &b64_dec(&sig_b64)?))
+pub fn pqc_verify_device_self_sig(
+    window: tauri::WebviewWindow,
+    ik_sig_pub_b64: String,
+    device_id: String,
+    dk_kem_pub_b64: String,
+    sig_b64: String,
+) -> Result<bool, String> {
+    crate::require_main_window(&window)?;
+    let pub_b = b64_dec_capped(&ik_sig_pub_b64, MAX_PQC_SMALL_BYTES)?;
+    let dk_pub = b64_dec_capped(&dk_kem_pub_b64, MAX_PQC_SMALL_BYTES)?;
+    let sig = b64_dec_capped(&sig_b64, MAX_PQC_SMALL_BYTES)?;
+    let msg = build_device_self_sig_msg(&device_id, &pub_b, &dk_pub)?;
+    Ok(hybrid_verify(&pub_b, DEVICE_SELF_SIG_DOMAIN, &msg, &sig))
 }
 
-#[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub fn pqc_wrap_cek_envelope(
+fn wrap_cek_envelope_core(
     channel_id: String,
     epoch: u64,
     sender_device_id: String,
@@ -799,9 +907,11 @@ pub fn pqc_wrap_cek_envelope(
     recipient_dk_kem_pub_b64: String,
     cek_b64: String,
 ) -> Result<WrappedCekDto, String> {
-    let mut sender_priv = b64_dec(&sender_ik_sig_priv_b64)?;
-    let mut cek = b64_dec(&cek_b64)?;
-    let (kem_ct, mut ss) = kem_encapsulate(&b64_dec(&recipient_dk_kem_pub_b64)?)?;
+    let sender_priv = b64_dec_secret(&sender_ik_sig_priv_b64, MAX_PQC_SMALL_BYTES)?;
+    let cek = b64_dec_secret(&cek_b64, 64)?;
+    let recip_pub = b64_dec_capped(&recipient_dk_kem_pub_b64, MAX_PQC_SMALL_BYTES)?;
+    let (kem_ct, ss) = kem_encapsulate(&recip_pub)?;
+    let ss = Zeroizing::new(ss);
     let aad = build_cek_env_aad(&channel_id, epoch, &sender_device_id, &recipient_device_id)?;
     let nonce = random_bytes_vec(AES256GCM_NONCE_LEN)?;
     let ct = aead_encrypt(&ss, &nonce, &cek, &aad)?;
@@ -809,15 +919,13 @@ pub fn pqc_wrap_cek_envelope(
     wrapped.extend_from_slice(&nonce);
     wrapped.extend_from_slice(&ct);
 
-    let mut sig_msg = Vec::with_capacity(aad.len() + kem_ct.len() + wrapped.len());
+    let mut sig_msg = Vec::with_capacity(aad.len() + 1 + kem_ct.len() + wrapped.len());
     sig_msg.extend_from_slice(&aad);
+    sig_msg.push(b'|');
     sig_msg.extend_from_slice(&kem_ct);
     sig_msg.extend_from_slice(&wrapped);
     let sig = hybrid_sign(&sender_priv, CEK_ENVELOPE_SIG_DOMAIN, &sig_msg)?;
 
-    sender_priv.zeroize();
-    cek.zeroize();
-    ss.zeroize();
     Ok(WrappedCekDto {
         kem_ciphertext_b64: b64_enc(&kem_ct),
         wrapped_cek_b64: b64_enc(&wrapped),
@@ -828,7 +936,34 @@ pub fn pqc_wrap_cek_envelope(
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub fn pqc_unwrap_cek_envelope(
+pub async fn pqc_wrap_cek_envelope(
+    window: tauri::WebviewWindow,
+    channel_id: String,
+    epoch: u64,
+    sender_device_id: String,
+    sender_ik_sig_priv_b64: String,
+    recipient_device_id: String,
+    recipient_dk_kem_pub_b64: String,
+    cek_b64: String,
+) -> Result<WrappedCekDto, String> {
+    crate::require_main_window(&window)?;
+    tokio::task::spawn_blocking(move || {
+        wrap_cek_envelope_core(
+            channel_id,
+            epoch,
+            sender_device_id,
+            sender_ik_sig_priv_b64,
+            recipient_device_id,
+            recipient_dk_kem_pub_b64,
+            cek_b64,
+        )
+    })
+    .await
+    .map_err(|e| format!("Crypto task failed: {e}"))?
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unwrap_cek_envelope_core(
     channel_id: String,
     epoch: u64,
     sender_device_id: String,
@@ -840,33 +975,68 @@ pub fn pqc_unwrap_cek_envelope(
     sender_sig_b64: String,
 ) -> Result<String, String> {
     let aad = build_cek_env_aad(&channel_id, epoch, &sender_device_id, &recipient_device_id)?;
-    let kem_ct = b64_dec(&kem_ciphertext_b64)?;
-    let wrapped = b64_dec(&wrapped_cek_b64)?;
-    let sig = b64_dec(&sender_sig_b64)?;
-    let sender_pub = b64_dec(&sender_ik_sig_pub_b64)?;
+    let kem_ct = b64_dec_capped(&kem_ciphertext_b64, MAX_PQC_SMALL_BYTES)?;
+    let wrapped = b64_dec_capped(&wrapped_cek_b64, MAX_PQC_SMALL_BYTES)?;
+    let sig = b64_dec_capped(&sender_sig_b64, MAX_PQC_SMALL_BYTES)?;
+    let sender_pub = b64_dec_capped(&sender_ik_sig_pub_b64, MAX_PQC_SMALL_BYTES)?;
     if wrapped.len() < AES256GCM_NONCE_LEN + AES256GCM_TAG_LEN {
         return Err("wrapped_cek truncated".into());
     }
-    let mut sig_msg = Vec::with_capacity(aad.len() + kem_ct.len() + wrapped.len());
+    let mut sig_msg = Vec::with_capacity(aad.len() + 1 + kem_ct.len() + wrapped.len());
     sig_msg.extend_from_slice(&aad);
+    sig_msg.push(b'|');
     sig_msg.extend_from_slice(&kem_ct);
     sig_msg.extend_from_slice(&wrapped);
     if !hybrid_verify(&sender_pub, CEK_ENVELOPE_SIG_DOMAIN, &sig_msg, &sig) {
         return Err("Invalid Hybrid PQ signature on CEK envelope".into());
     }
-    let mut recip_priv = b64_dec(&recipient_dk_kem_priv_b64)?;
-    let mut ss = kem_decapsulate(&recip_priv, &kem_ct)?;
-    let mut cek = aead_decrypt(&ss, &wrapped[..AES256GCM_NONCE_LEN], &wrapped[AES256GCM_NONCE_LEN..], &aad)?;
-    let out = b64_enc(&cek);
-    recip_priv.zeroize();
-    ss.zeroize();
-    cek.zeroize();
-    Ok(out)
+    let recip_priv = b64_dec_secret(&recipient_dk_kem_priv_b64, MAX_PQC_SMALL_BYTES)?;
+    let ss = Zeroizing::new(kem_decapsulate(&recip_priv, &kem_ct)?);
+    let cek = Zeroizing::new(aead_decrypt(
+        &ss,
+        &wrapped[..AES256GCM_NONCE_LEN],
+        &wrapped[AES256GCM_NONCE_LEN..],
+        &aad,
+    )?);
+    Ok(b64_enc(&cek))
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn pqc_unwrap_cek_envelope(
+    window: tauri::WebviewWindow,
+    channel_id: String,
+    epoch: u64,
+    sender_device_id: String,
+    sender_ik_sig_pub_b64: String,
+    recipient_device_id: String,
+    recipient_dk_kem_priv_b64: String,
+    kem_ciphertext_b64: String,
+    wrapped_cek_b64: String,
+    sender_sig_b64: String,
+) -> Result<String, String> {
+    crate::require_main_window(&window)?;
+    tokio::task::spawn_blocking(move || {
+        unwrap_cek_envelope_core(
+            channel_id,
+            epoch,
+            sender_device_id,
+            sender_ik_sig_pub_b64,
+            recipient_device_id,
+            recipient_dk_kem_priv_b64,
+            kem_ciphertext_b64,
+            wrapped_cek_b64,
+            sender_sig_b64,
+        )
+    })
+    .await
+    .map_err(|e| format!("Crypto task failed: {e}"))?
 }
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub fn pqc_encrypt_message(
+    window: tauri::WebviewWindow,
     cek_b64: String,
     channel_id: String,
     obj_uuid: String,
@@ -876,21 +1046,23 @@ pub fn pqc_encrypt_message(
     reply_to_id: Option<String>,
     nonce_b64: Option<String>,
 ) -> Result<EncryptedMsgDto, String> {
-    let cek = b64_dec(&cek_b64)?;
+    crate::require_main_window(&window)?;
+    let cek = b64_dec_secret(&cek_b64, 64)?;
     let nonce = match nonce_b64 {
-        Some(n) => b64_dec(&n)?,
+        Some(n) => b64_dec_capped(&n, 64)?,
         None => random_bytes_vec(AES256GCM_NONCE_LEN)?,
     };
-    let mut k_obj = derive_obj_key(&cek, &nonce, &obj_uuid)?;
+    let k_obj = Zeroizing::new(derive_obj_key(&cek, &nonce, &obj_uuid)?);
     let aad = build_message_aad(&channel_id, &obj_uuid, &author_id, epoch, reply_to_id.as_deref())?;
-    let ct = aead_encrypt(&k_obj, &nonce, &b64_dec(&plaintext_b64)?, &aad)?;
-    k_obj.zeroize();
+    let pt = b64_dec_secret(&plaintext_b64, MAX_PQC_SMALL_BYTES)?;
+    let ct = aead_encrypt(&k_obj, &nonce, &pt, &aad)?;
     Ok(EncryptedMsgDto { nonce_b64: b64_enc(&nonce), ciphertext_b64: b64_enc(&ct), aad_b64: b64_enc(&aad) })
 }
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub fn pqc_decrypt_message(
+    window: tauri::WebviewWindow,
     cek_b64: String,
     channel_id: String,
     obj_uuid: String,
@@ -900,49 +1072,96 @@ pub fn pqc_decrypt_message(
     ciphertext_b64: String,
     reply_to_id: Option<String>,
 ) -> Result<String, String> {
-    let cek = b64_dec(&cek_b64)?;
-    let nonce = b64_dec(&nonce_b64)?;
-    let mut k_obj = derive_obj_key(&cek, &nonce, &obj_uuid)?;
+    crate::require_main_window(&window)?;
+    let cek = b64_dec_secret(&cek_b64, 64)?;
+    let nonce = b64_dec_capped(&nonce_b64, 64)?;
+    let k_obj = Zeroizing::new(derive_obj_key(&cek, &nonce, &obj_uuid)?);
     let aad = build_message_aad(&channel_id, &obj_uuid, &author_id, epoch, reply_to_id.as_deref())?;
-    let pt = aead_decrypt(&k_obj, &nonce, &b64_dec(&ciphertext_b64)?, &aad)?;
-    k_obj.zeroize();
+    let ct = b64_dec_capped(&ciphertext_b64, MAX_PQC_SMALL_BYTES)?;
+    let pt = Zeroizing::new(aead_decrypt(&k_obj, &nonce, &ct, &aad)?);
     Ok(b64_enc(&pt))
 }
 
+fn sign_message_core(
+    ik_sig_priv: &[u8],
+    aad: &[u8],
+    nonce: &[u8],
+    ct: &[u8],
+) -> Result<Vec<u8>, String> {
+    let mut framed = Vec::with_capacity(aad.len() + 1 + nonce.len() + ct.len());
+    framed.extend_from_slice(aad);
+    framed.push(b'|');
+    framed.extend_from_slice(nonce);
+    framed.extend_from_slice(ct);
+    hybrid_sign(ik_sig_priv, MSG_SIG_DOMAIN, &framed)
+}
+
+fn verify_message_signature_core(
+    ik_sig_pub: &[u8],
+    aad: &[u8],
+    nonce: &[u8],
+    ct: &[u8],
+    sig: &[u8],
+) -> bool {
+    let mut framed = Vec::with_capacity(aad.len() + 1 + nonce.len() + ct.len());
+    framed.extend_from_slice(aad);
+    framed.push(b'|');
+    framed.extend_from_slice(nonce);
+    framed.extend_from_slice(ct);
+    hybrid_verify(ik_sig_pub, MSG_SIG_DOMAIN, &framed, sig)
+}
+
 #[tauri::command]
-pub fn pqc_sign_message(ik_sig_priv_b64: String, aad_b64: String, nonce_b64: String, ciphertext_b64: String) -> Result<String, String> {
-    let mut s = b64_dec(&ik_sig_priv_b64)?;
-    let aad = b64_dec(&aad_b64)?;
-    let nonce = b64_dec(&nonce_b64)?;
-    let ct = b64_dec(&ciphertext_b64)?;
-    let mut framed = Vec::with_capacity(aad.len() + nonce.len() + ct.len());
-    framed.extend_from_slice(&aad);
-    framed.extend_from_slice(&nonce);
-    framed.extend_from_slice(&ct);
-    let sig = hybrid_sign(&s, MSG_SIG_DOMAIN, &framed)?;
-    s.zeroize();
+pub fn pqc_sign_message(
+    window: tauri::WebviewWindow,
+    ik_sig_priv_b64: String,
+    aad_b64: String,
+    nonce_b64: String,
+    ciphertext_b64: String,
+) -> Result<String, String> {
+    crate::require_main_window(&window)?;
+    let s = b64_dec_secret(&ik_sig_priv_b64, MAX_PQC_SMALL_BYTES)?;
+    let aad = b64_dec_capped(&aad_b64, MAX_PQC_SMALL_BYTES)?;
+    let nonce = b64_dec_capped(&nonce_b64, 64)?;
+    let ct = b64_dec_capped(&ciphertext_b64, MAX_PQC_SMALL_BYTES)?;
+    let sig = sign_message_core(&s, &aad, &nonce, &ct)?;
     Ok(b64_enc(&sig))
 }
 
 #[tauri::command]
-pub fn pqc_verify_message_signature(ik_sig_pub_b64: String, aad_b64: String, nonce_b64: String, ciphertext_b64: String, sig_b64: String) -> Result<bool, String> {
-    let aad = b64_dec(&aad_b64)?;
-    let nonce = b64_dec(&nonce_b64)?;
-    let ct = b64_dec(&ciphertext_b64)?;
-    let mut framed = Vec::with_capacity(aad.len() + nonce.len() + ct.len());
-    framed.extend_from_slice(&aad);
-    framed.extend_from_slice(&nonce);
-    framed.extend_from_slice(&ct);
-    Ok(hybrid_verify(&b64_dec(&ik_sig_pub_b64)?, MSG_SIG_DOMAIN, &framed, &b64_dec(&sig_b64)?))
+pub fn pqc_verify_message_signature(
+    window: tauri::WebviewWindow,
+    ik_sig_pub_b64: String,
+    aad_b64: String,
+    nonce_b64: String,
+    ciphertext_b64: String,
+    sig_b64: String,
+) -> Result<bool, String> {
+    crate::require_main_window(&window)?;
+    let aad = b64_dec_capped(&aad_b64, MAX_PQC_SMALL_BYTES)?;
+    let nonce = b64_dec_capped(&nonce_b64, 64)?;
+    let ct = b64_dec_capped(&ciphertext_b64, MAX_PQC_SMALL_BYTES)?;
+    let pub_b = b64_dec_capped(&ik_sig_pub_b64, MAX_PQC_SMALL_BYTES)?;
+    let sig = b64_dec_capped(&sig_b64, MAX_PQC_SMALL_BYTES)?;
+    Ok(verify_message_signature_core(&pub_b, &aad, &nonce, &ct, &sig))
 }
 
 #[tauri::command]
-pub fn pqc_derive_mek(cek_b64: String, channel_id: String, epoch: u64) -> Result<String, String> {
-    Ok(b64_enc(&derive_mek(&b64_dec(&cek_b64)?, &channel_id, epoch)?))
+pub fn pqc_derive_mek(
+    window: tauri::WebviewWindow,
+    cek_b64: String,
+    channel_id: String,
+    epoch: u64,
+) -> Result<String, String> {
+    crate::require_main_window(&window)?;
+    let cek = b64_dec_secret(&cek_b64, 64)?;
+    let mek = Zeroizing::new(derive_mek(&cek, &channel_id, epoch)?);
+    Ok(b64_enc(&mek))
 }
 
 #[tauri::command]
-pub fn pqc_encrypt_attachment_blob(
+pub async fn pqc_encrypt_attachment_blob(
+    window: tauri::WebviewWindow,
     plaintext_b64: String,
     channel_id: String,
     attachment_id: String,
@@ -950,31 +1169,35 @@ pub fn pqc_encrypt_attachment_blob(
     file_key_b64: Option<String>,
     nonce_b64: Option<String>,
 ) -> Result<EncryptedAttachmentDto, String> {
-    let mut fkey = match file_key_b64 {
-        Some(k) => b64_dec(&k)?,
-        None => random_bytes_vec(AES256GCM_KEY_LEN)?,
-    };
-    let nonce = match nonce_b64 {
-        Some(n) => b64_dec(&n)?,
-        None => random_bytes_vec(AES256GCM_NONCE_LEN)?,
-    };
-    let aad = build_attachment_aad(&channel_id, &attachment_id, is_preview)?;
-    let plaintext = b64_dec(&plaintext_b64)?;
-    let ct = aead_encrypt(&fkey, &nonce, &plaintext, &aad)?;
-    let sha_hex = hex::encode(sha384_bytes(&plaintext));
-    let dto = EncryptedAttachmentDto {
-        file_key_b64: b64_enc(&fkey),
-        nonce_b64: b64_enc(&nonce),
-        ciphertext_b64: b64_enc(&ct),
-        sha384_hex: sha_hex,
-    };
-    fkey.zeroize();
-    Ok(dto)
+    crate::require_main_window(&window)?;
+    tokio::task::spawn_blocking(move || {
+        let fkey = match file_key_b64 {
+            Some(k) => b64_dec_secret(&k, 64)?,
+            None => Zeroizing::new(random_bytes_vec(AES256GCM_KEY_LEN)?),
+        };
+        let nonce = match nonce_b64 {
+            Some(n) => b64_dec_capped(&n, 64)?,
+            None => random_bytes_vec(AES256GCM_NONCE_LEN)?,
+        };
+        let aad = build_attachment_aad(&channel_id, &attachment_id, is_preview)?;
+        let plaintext = b64_dec_secret(&plaintext_b64, MAX_PQC_BLOB_BYTES)?;
+        let ct = aead_encrypt(&fkey, &nonce, &plaintext, &aad)?;
+        let sha_hex = hex::encode(sha384_bytes(&plaintext));
+        Ok(EncryptedAttachmentDto {
+            file_key_b64: b64_enc(&fkey),
+            nonce_b64: b64_enc(&nonce),
+            ciphertext_b64: b64_enc(&ct),
+            sha384_hex: sha_hex,
+        })
+    })
+    .await
+    .map_err(|e| format!("Crypto task failed: {e}"))?
 }
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub fn pqc_decrypt_attachment_blob(
+pub async fn pqc_decrypt_attachment_blob(
+    window: tauri::WebviewWindow,
     ciphertext_b64: String,
     channel_id: String,
     attachment_id: String,
@@ -983,23 +1206,27 @@ pub fn pqc_decrypt_attachment_blob(
     is_preview: bool,
     expected_sha384_hex: Option<String>,
 ) -> Result<String, String> {
-    let ct = b64_dec(&ciphertext_b64)?;
-    let aad = build_attachment_aad(&channel_id, &attachment_id, is_preview)?;
-    let mut fkey = b64_dec(&file_key_b64)?;
-    let pt = aead_decrypt(&fkey, &b64_dec(&nonce_b64)?, &ct, &aad)?;
-    fkey.zeroize();
-    if let Some(exp) = expected_sha384_hex {
-        let got = hex::encode(sha384_bytes(&pt));
-        if !bool::from(got.as_bytes().ct_eq(exp.trim().to_lowercase().as_bytes())) {
-            return Err("Attachment SHA-384 integrity mismatch".into());
+    crate::require_main_window(&window)?;
+    tokio::task::spawn_blocking(move || {
+        let ct = b64_dec_capped(&ciphertext_b64, MAX_PQC_BLOB_BYTES)?;
+        let aad = build_attachment_aad(&channel_id, &attachment_id, is_preview)?;
+        let fkey = b64_dec_secret(&file_key_b64, 64)?;
+        let nonce = b64_dec_capped(&nonce_b64, 64)?;
+        let pt = Zeroizing::new(aead_decrypt(&fkey, &nonce, &ct, &aad)?);
+        if let Some(exp) = expected_sha384_hex {
+            let got = hex::encode(sha384_bytes(&pt));
+            if !bool::from(got.as_bytes().ct_eq(exp.trim().to_lowercase().as_bytes())) {
+                return Err("Attachment SHA-384 integrity mismatch".into());
+            }
         }
-    }
-    Ok(b64_enc(&pt))
+        Ok(b64_enc(&pt))
+    })
+    .await
+    .map_err(|e| format!("Crypto task failed: {e}"))?
 }
 
-#[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub fn pqc_encrypt_p2p_signal(
+fn encrypt_p2p_signal_core(
     cek_b64: String,
     dm_id: String,
     transfer_id: String,
@@ -1009,22 +1236,22 @@ pub fn pqc_encrypt_p2p_signal(
     sender_ik_sig_priv_b64: String,
     nonce_b64: Option<String>,
 ) -> Result<EncryptedP2pSignalDto, String> {
-    let cek = b64_dec(&cek_b64)?;
-    let mut sig_key = derive_p2p_signal_key(&cek, &dm_id, epoch)?;
+    let cek = b64_dec_secret(&cek_b64, 64)?;
+    let sig_key = Zeroizing::new(derive_p2p_signal_key(&cek, &dm_id, epoch)?);
     let aad = build_p2p_signal_aad(&dm_id, &transfer_id, &sender_user_id, epoch)?;
     let nonce = match nonce_b64 {
-        Some(n) => b64_dec(&n)?,
+        Some(n) => b64_dec_capped(&n, 64)?,
         None => random_bytes_vec(AES256GCM_NONCE_LEN)?,
     };
-    let ct = aead_encrypt(&sig_key, &nonce, &b64_dec(&plaintext_b64)?, &aad)?;
-    let mut framed = Vec::with_capacity(aad.len() + nonce.len() + ct.len());
+    let pt = b64_dec_secret(&plaintext_b64, MAX_PQC_SMALL_BYTES)?;
+    let ct = aead_encrypt(&sig_key, &nonce, &pt, &aad)?;
+    let mut framed = Vec::with_capacity(aad.len() + 1 + nonce.len() + ct.len());
     framed.extend_from_slice(&aad);
+    framed.push(b'|');
     framed.extend_from_slice(&nonce);
     framed.extend_from_slice(&ct);
-    let mut sender_priv = b64_dec(&sender_ik_sig_priv_b64)?;
+    let sender_priv = b64_dec_secret(&sender_ik_sig_priv_b64, MAX_PQC_SMALL_BYTES)?;
     let sig = hybrid_sign(&sender_priv, P2P_SIG_DOMAIN, &framed)?;
-    sig_key.zeroize();
-    sender_priv.zeroize();
     Ok(EncryptedP2pSignalDto {
         nonce_b64: b64_enc(&nonce),
         ciphertext_b64: b64_enc(&ct),
@@ -1033,9 +1260,8 @@ pub fn pqc_encrypt_p2p_signal(
     })
 }
 
-#[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub fn pqc_decrypt_p2p_signal(
+fn decrypt_p2p_signal_core(
     cek_b64: String,
     dm_id: String,
     transfer_id: String,
@@ -1047,27 +1273,91 @@ pub fn pqc_decrypt_p2p_signal(
     sender_ik_sig_pub_b64: String,
 ) -> Result<String, String> {
     let aad = build_p2p_signal_aad(&dm_id, &transfer_id, &sender_user_id, epoch)?;
-    let nonce = b64_dec(&nonce_b64)?;
-    let ct = b64_dec(&ciphertext_b64)?;
-    let sig = b64_dec(&sender_sig_b64)?;
-    let mut framed = Vec::with_capacity(aad.len() + nonce.len() + ct.len());
+    let nonce = b64_dec_capped(&nonce_b64, 64)?;
+    let ct = b64_dec_capped(&ciphertext_b64, MAX_PQC_SMALL_BYTES)?;
+    let sig = b64_dec_capped(&sender_sig_b64, MAX_PQC_SMALL_BYTES)?;
+    let sender_pub = b64_dec_capped(&sender_ik_sig_pub_b64, MAX_PQC_SMALL_BYTES)?;
+    let mut framed = Vec::with_capacity(aad.len() + 1 + nonce.len() + ct.len());
     framed.extend_from_slice(&aad);
+    framed.push(b'|');
     framed.extend_from_slice(&nonce);
     framed.extend_from_slice(&ct);
-    if !hybrid_verify(&b64_dec(&sender_ik_sig_pub_b64)?, P2P_SIG_DOMAIN, &framed, &sig) {
+    if !hybrid_verify(&sender_pub, P2P_SIG_DOMAIN, &framed, &sig) {
         return Err("Invalid Hybrid PQ signature on P2P signal".into());
     }
-    let cek = b64_dec(&cek_b64)?;
-    let mut sig_key = derive_p2p_signal_key(&cek, &dm_id, epoch)?;
-    let pt = aead_decrypt(&sig_key, &nonce, &ct, &aad)?;
-    sig_key.zeroize();
+    let cek = b64_dec_secret(&cek_b64, 64)?;
+    let sig_key = Zeroizing::new(derive_p2p_signal_key(&cek, &dm_id, epoch)?);
+    let pt = Zeroizing::new(aead_decrypt(&sig_key, &nonce, &ct, &aad)?);
     Ok(b64_enc(&pt))
 }
 
 #[tauri::command]
-pub fn pqc_wrap_vault(key_b64: String, plaintext_b64: String, aad_b64: String) -> Result<String, String> {
+#[allow(clippy::too_many_arguments)]
+pub fn pqc_encrypt_p2p_signal(
+    window: tauri::WebviewWindow,
+    cek_b64: String,
+    dm_id: String,
+    transfer_id: String,
+    sender_user_id: String,
+    epoch: u64,
+    plaintext_b64: String,
+    sender_ik_sig_priv_b64: String,
+    nonce_b64: Option<String>,
+) -> Result<EncryptedP2pSignalDto, String> {
+    crate::require_main_window(&window)?;
+    encrypt_p2p_signal_core(
+        cek_b64,
+        dm_id,
+        transfer_id,
+        sender_user_id,
+        epoch,
+        plaintext_b64,
+        sender_ik_sig_priv_b64,
+        nonce_b64,
+    )
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn pqc_decrypt_p2p_signal(
+    window: tauri::WebviewWindow,
+    cek_b64: String,
+    dm_id: String,
+    transfer_id: String,
+    sender_user_id: String,
+    epoch: u64,
+    nonce_b64: String,
+    ciphertext_b64: String,
+    sender_sig_b64: String,
+    sender_ik_sig_pub_b64: String,
+) -> Result<String, String> {
+    crate::require_main_window(&window)?;
+    decrypt_p2p_signal_core(
+        cek_b64,
+        dm_id,
+        transfer_id,
+        sender_user_id,
+        epoch,
+        nonce_b64,
+        ciphertext_b64,
+        sender_sig_b64,
+        sender_ik_sig_pub_b64,
+    )
+}
+
+#[tauri::command]
+pub fn pqc_wrap_vault(
+    window: tauri::WebviewWindow,
+    key_b64: String,
+    plaintext_b64: String,
+    aad_b64: String,
+) -> Result<String, String> {
+    crate::require_main_window(&window)?;
+    let key = b64_dec_secret(&key_b64, 64)?;
+    let pt = b64_dec_secret(&plaintext_b64, MAX_PQC_BLOB_BYTES)?;
+    let aad = b64_dec_capped(&aad_b64, MAX_PQC_SMALL_BYTES)?;
     let nonce = random_bytes_vec(AES256GCM_NONCE_LEN)?;
-    let ct = aead_encrypt(&b64_dec(&key_b64)?, &nonce, &b64_dec(&plaintext_b64)?, &b64_dec(&aad_b64)?)?;
+    let ct = aead_encrypt(&key, &nonce, &pt, &aad)?;
     let mut out = Vec::with_capacity(nonce.len() + ct.len());
     out.extend_from_slice(&nonce);
     out.extend_from_slice(&ct);
@@ -1075,29 +1365,44 @@ pub fn pqc_wrap_vault(key_b64: String, plaintext_b64: String, aad_b64: String) -
 }
 
 #[tauri::command]
-pub fn pqc_unwrap_vault(key_b64: String, blob_b64: String, aad_b64: String) -> Result<String, String> {
-    let blob = b64_dec(&blob_b64)?;
+pub fn pqc_unwrap_vault(
+    window: tauri::WebviewWindow,
+    key_b64: String,
+    blob_b64: String,
+    aad_b64: String,
+) -> Result<String, String> {
+    crate::require_main_window(&window)?;
+    let blob = b64_dec_capped(&blob_b64, MAX_PQC_BLOB_BYTES)?;
     if blob.len() < AES256GCM_NONCE_LEN + AES256GCM_TAG_LEN {
         return Err("Vault blob truncated".into());
     }
-    let key = b64_dec(&key_b64)?;
-    let aad = b64_dec(&aad_b64)?;
-    let res = aead_decrypt(&key, &blob[..AES256GCM_NONCE_LEN], &blob[AES256GCM_NONCE_LEN..], &aad)
-        .or_else(|_| {
-            if !aad.is_empty() {
-                aead_decrypt(&key, &blob[..AES256GCM_NONCE_LEN], &blob[AES256GCM_NONCE_LEN..], &[])
-            } else {
-                Err("Vault decrypt failed".into())
-            }
-        })?;
+    let key = b64_dec_secret(&key_b64, 64)?;
+    let aad = b64_dec_capped(&aad_b64, MAX_PQC_SMALL_BYTES)?;
+    let res = Zeroizing::new(
+        aead_decrypt(&key, &blob[..AES256GCM_NONCE_LEN], &blob[AES256GCM_NONCE_LEN..], &aad)
+            .or_else(|_| {
+                if !aad.is_empty() {
+                    aead_decrypt(&key, &blob[..AES256GCM_NONCE_LEN], &blob[AES256GCM_NONCE_LEN..], &[])
+                } else {
+                    Err("Vault decrypt failed".into())
+                }
+            })?,
+    );
     Ok(b64_enc(&res))
 }
 
 #[tauri::command]
-pub fn pqc_encrypt_device_label(key_b64: String, device_id: String, label: String) -> Result<String, String> {
+pub fn pqc_encrypt_device_label(
+    window: tauri::WebviewWindow,
+    key_b64: String,
+    device_id: String,
+    label: String,
+) -> Result<String, String> {
+    crate::require_main_window(&window)?;
+    let key = b64_dec_secret(&key_b64, 64)?;
     let nonce = random_bytes_vec(AES256GCM_NONCE_LEN)?;
     let aad = build_device_label_aad(&device_id)?;
-    let ct = aead_encrypt(&b64_dec(&key_b64)?, &nonce, label.as_bytes(), &aad)?;
+    let ct = aead_encrypt(&key, &nonce, label.as_bytes(), &aad)?;
     let mut out = Vec::with_capacity(nonce.len() + ct.len());
     out.extend_from_slice(&nonce);
     out.extend_from_slice(&ct);
@@ -1105,32 +1410,69 @@ pub fn pqc_encrypt_device_label(key_b64: String, device_id: String, label: Strin
 }
 
 #[tauri::command]
-pub fn pqc_decrypt_device_label(key_b64: String, device_id: String, blob_b64: String) -> Result<String, String> {
-    let blob = b64_dec(&blob_b64)?;
+pub fn pqc_decrypt_device_label(
+    window: tauri::WebviewWindow,
+    key_b64: String,
+    device_id: String,
+    blob_b64: String,
+) -> Result<String, String> {
+    crate::require_main_window(&window)?;
+    let blob = b64_dec_capped(&blob_b64, MAX_PQC_SMALL_BYTES)?;
     if blob.len() < AES256GCM_NONCE_LEN + AES256GCM_TAG_LEN {
         return Err("Device label blob truncated".into());
     }
-    let key = b64_dec(&key_b64)?;
+    let key = b64_dec_secret(&key_b64, 64)?;
     let aad = build_device_label_aad(&device_id)?;
-    let plain = aead_decrypt(&key, &blob[..AES256GCM_NONCE_LEN], &blob[AES256GCM_NONCE_LEN..], &aad)
-        .or_else(|_| aead_decrypt(&key, &blob[..AES256GCM_NONCE_LEN], &blob[AES256GCM_NONCE_LEN..], &[]))?;
-    String::from_utf8(plain).map_err(|e| format!("Invalid UTF-8 label: {e}"))
+    let plain = Zeroizing::new(
+        aead_decrypt(&key, &blob[..AES256GCM_NONCE_LEN], &blob[AES256GCM_NONCE_LEN..], &aad)
+            .or_else(|_| aead_decrypt(&key, &blob[..AES256GCM_NONCE_LEN], &blob[AES256GCM_NONCE_LEN..], &[]))?,
+    );
+    String::from_utf8(plain.to_vec()).map_err(|e| format!("Invalid UTF-8 label: {e}"))
 }
 
 #[tauri::command]
-pub fn pqc_encode_p2p_chunk(transfer_id: String, file_key_b64: String, chunk_index: u64, plaintext_b64: String, is_final: bool, nonce_b64: Option<String>) -> Result<String, String> {
-    let n_vec = match nonce_b64 {
-        Some(n) => Some(b64_dec(&n)?),
-        None => None,
-    };
-    let frame = encode_p2p_chunk(&transfer_id, &b64_dec(&file_key_b64)?, chunk_index, &b64_dec(&plaintext_b64)?, is_final, n_vec.as_deref())?;
-    Ok(b64_enc(&frame))
+pub async fn pqc_encode_p2p_chunk(
+    window: tauri::WebviewWindow,
+    transfer_id: String,
+    file_key_b64: String,
+    chunk_index: u64,
+    plaintext_b64: String,
+    is_final: bool,
+    nonce_b64: Option<String>,
+) -> Result<String, String> {
+    crate::require_main_window(&window)?;
+    tokio::task::spawn_blocking(move || {
+        let n_vec = match nonce_b64 {
+            Some(n) => Some(b64_dec_capped(&n, 64)?),
+            None => None,
+        };
+        let fkey = b64_dec_secret(&file_key_b64, 64)?;
+        let pt = b64_dec_secret(&plaintext_b64, MAX_PQC_SMALL_BYTES)?;
+        let frame = encode_p2p_chunk(&transfer_id, &fkey, chunk_index, &pt, is_final, n_vec.as_deref())?;
+        Ok(b64_enc(&frame))
+    })
+    .await
+    .map_err(|e| format!("Crypto task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn pqc_decode_p2p_chunk(transfer_id: String, file_key_b64: String, expected_chunk_index: u64, frame_b64: String) -> Result<DecodedChunkDto, String> {
-    let (pt, is_final) = decode_p2p_chunk(&transfer_id, &b64_dec(&file_key_b64)?, expected_chunk_index, &b64_dec(&frame_b64)?)?;
-    Ok(DecodedChunkDto { plaintext_b64: b64_enc(&pt), is_final })
+pub async fn pqc_decode_p2p_chunk(
+    window: tauri::WebviewWindow,
+    transfer_id: String,
+    file_key_b64: String,
+    expected_chunk_index: u64,
+    frame_b64: String,
+) -> Result<DecodedChunkDto, String> {
+    crate::require_main_window(&window)?;
+    tokio::task::spawn_blocking(move || {
+        let fkey = b64_dec_secret(&file_key_b64, 64)?;
+        let frame = b64_dec_capped(&frame_b64, MAX_PQC_SMALL_BYTES)?;
+        let (pt, is_final) = decode_p2p_chunk(&transfer_id, &fkey, expected_chunk_index, &frame)?;
+        let pt = Zeroizing::new(pt);
+        Ok(DecodedChunkDto { plaintext_b64: b64_enc(&pt), is_final })
+    })
+    .await
+    .map_err(|e| format!("Crypto task failed: {e}"))?
 }
 
 #[cfg(test)]
@@ -1212,9 +1554,9 @@ mod tests {
             pk["argon2id_params"]["time_cost"].as_u64().unwrap() as u32,
             pk["argon2id_params"]["parallelism"].as_u64().unwrap() as u32,
         ).unwrap();
-        assert_eq!(hex::encode(master), pk["master_hex"].as_str().unwrap());
-        assert_eq!(hex::encode(hkdf_sha384(&master, &[], AUTH_SECRET_INFO, 32).unwrap()), pk["auth_secret_hex"].as_str().unwrap());
-        assert_eq!(hex::encode(hkdf_sha384(&master, &[], VAULT_KEY_INFO, 32).unwrap()), pk["vault_key_hex"].as_str().unwrap());
+        assert_eq!(hex::encode(&master), pk["master_hex"].as_str().unwrap());
+        assert_eq!(hex::encode(hkdf_sha384(&*master, &[], AUTH_SECRET_INFO, 32).unwrap()), pk["auth_secret_hex"].as_str().unwrap());
+        assert_eq!(hex::encode(hkdf_sha384(&*master, &[], VAULT_KEY_INFO, 32).unwrap()), pk["vault_key_hex"].as_str().unwrap());
 
         // Argon2id Recovery KDF
         let rk = &v["recovery_kdf"];
@@ -1225,14 +1567,48 @@ mod tests {
             rk["argon2id_params"]["time_cost"].as_u64().unwrap() as u32,
             rk["argon2id_params"]["parallelism"].as_u64().unwrap() as u32,
         ).unwrap();
-        assert_eq!(hex::encode(rmaster), rk["master_hex"].as_str().unwrap());
-        assert_eq!(hex::encode(hkdf_sha384(&rmaster, &[], RECOVERY_AUTH_INFO, 32).unwrap()), rk["recovery_auth_secret_hex"].as_str().unwrap());
-        assert_eq!(hex::encode(hkdf_sha384(&rmaster, &[], RECOVERY_VAULT_INFO, 32).unwrap()), rk["recovery_vault_key_hex"].as_str().unwrap());
+        assert_eq!(hex::encode(&rmaster), rk["master_hex"].as_str().unwrap());
+        assert_eq!(hex::encode(hkdf_sha384(&*rmaster, &[], RECOVERY_AUTH_INFO, 32).unwrap()), rk["recovery_auth_secret_hex"].as_str().unwrap());
+        assert_eq!(hex::encode(hkdf_sha384(&*rmaster, &[], RECOVERY_VAULT_INFO, 32).unwrap()), rk["recovery_vault_key_hex"].as_str().unwrap());
+
+        // CEK Envelope official cross-language vector (verifies aad || "|" || kem_ct || wrapped_cek)
+        let ce = &v["cek_envelope"];
+        let ce_unwrapped = unwrap_cek_envelope_core(
+            ce["channel_id"].as_str().unwrap().into(),
+            ce["epoch"].as_u64().unwrap(),
+            ce["sender_device_id"].as_str().unwrap().into(),
+            b64_enc(&ik_pub),
+            ce["recipient_device_id"].as_str().unwrap().into(),
+            b64_enc(&dk_priv),
+            b64_enc(&hex::decode(ce["kem_ciphertext_hex"].as_str().unwrap()).unwrap()),
+            b64_enc(&hex::decode(ce["wrapped_cek_hex"].as_str().unwrap()).unwrap()),
+            b64_enc(&hex::decode(ce["sender_sig_hex"].as_str().unwrap()).unwrap()),
+        ).expect("unwrap official cek_envelope vector");
+        assert_eq!(b64_dec(&ce_unwrapped).unwrap(), hex::decode(ce["cek_hex"].as_str().unwrap()).unwrap());
+
+        // Message signature framing MUST include '|' separator between aad and nonce||ciphertext
+        let rm = &aead["root_message"];
+        let rm_aad = hex::decode(rm["aad_hex"].as_str().unwrap()).unwrap();
+        let rm_nonce = hex::decode(rm["nonce_hex"].as_str().unwrap()).unwrap();
+        let rm_ct = hex::decode(rm["ciphertext_with_tag_hex"].as_str().unwrap()).unwrap();
+        let rm_sig = sign_message_core(&ik_priv, &rm_aad, &rm_nonce, &rm_ct).unwrap();
+        assert!(verify_message_signature_core(&ik_pub, &rm_aad, &rm_nonce, &rm_ct, &rm_sig));
+        let mut with_pipe = Vec::with_capacity(rm_aad.len() + 1 + rm_nonce.len() + rm_ct.len());
+        with_pipe.extend_from_slice(&rm_aad);
+        with_pipe.push(b'|');
+        with_pipe.extend_from_slice(&rm_nonce);
+        with_pipe.extend_from_slice(&rm_ct);
+        assert!(hybrid_verify(&ik_pub, MSG_SIG_DOMAIN, &with_pipe, &rm_sig));
+        let mut without_pipe = Vec::with_capacity(rm_aad.len() + rm_nonce.len() + rm_ct.len());
+        without_pipe.extend_from_slice(&rm_aad);
+        without_pipe.extend_from_slice(&rm_nonce);
+        without_pipe.extend_from_slice(&rm_ct);
+        assert!(!hybrid_verify(&ik_pub, MSG_SIG_DOMAIN, &without_pipe, &rm_sig));
 
         // CEK Envelope wrap/unwrap roundtrip
         let (r_pub, r_priv) = kem_keygen().unwrap();
         let (s_pub, s_priv) = sig_keygen().unwrap();
-        let env = pqc_wrap_cek_envelope(
+        let env = wrap_cek_envelope_core(
             "01950000-0000-7000-8000-000000000001".into(),
             1,
             "sender-dev".into(),
@@ -1241,7 +1617,7 @@ mod tests {
             b64_enc(&r_pub),
             b64_enc(&cek),
         ).unwrap();
-        let unwrapped = pqc_unwrap_cek_envelope(
+        let unwrapped = unwrap_cek_envelope_core(
             "01950000-0000-7000-8000-000000000001".into(),
             1,
             "sender-dev".into(),
@@ -1253,6 +1629,16 @@ mod tests {
             env.sender_sig_b64,
         ).unwrap();
         assert_eq!(b64_dec(&unwrapped).unwrap(), cek);
+    }
+
+    #[test]
+    fn b64_dec_capped_rejects_oversized_inputs() {
+        let ok = b64_enc(&vec![0x42u8; 32]);
+        assert_eq!(b64_dec_capped(&ok, 32).unwrap().len(), 32);
+        let too_big = b64_enc(&vec![0x42u8; 65]);
+        assert!(b64_dec_capped(&too_big, 64).is_err());
+        let huge = "A".repeat(1000);
+        assert!(b64_dec_capped(&huge, 32).is_err());
     }
 
     #[test]
@@ -1275,6 +1661,47 @@ mod tests {
         let pt = hex::decode(s["plaintext_hex"].as_str().unwrap()).unwrap();
         let ct = aead_encrypt(&key, &nonce, &pt, &aad).unwrap();
         assert_eq!(hex::encode(&ct), s["ciphertext_with_tag_hex"].as_str().unwrap());
+
+        // Official P2P signal signature verification & decryption (verifies aad || "|" || nonce || ciphertext)
+        let s_sig = hex::decode(s["sender_sig_hex"].as_str().unwrap()).unwrap();
+        let s_pub = hex::decode(s["sender_ik_sig_pub_hex"].as_str().unwrap()).unwrap();
+        let dec_sig_pt = decrypt_p2p_signal_core(
+            b64_enc(&cek),
+            dm_id.into(),
+            tx_id.into(),
+            sender_uid.into(),
+            epoch,
+            b64_enc(&nonce),
+            b64_enc(&ct),
+            b64_enc(&s_sig),
+            b64_enc(&s_pub),
+        ).expect("decrypt and verify official p2p signal vector");
+        assert_eq!(b64_dec(&dec_sig_pt).unwrap(), pt);
+
+        // Fresh encrypt/decrypt roundtrip
+        let s_priv = hex::decode(s["sender_ik_sig_priv_hex"].as_str().unwrap()).unwrap();
+        let fresh_sig = encrypt_p2p_signal_core(
+            b64_enc(&cek),
+            dm_id.into(),
+            tx_id.into(),
+            sender_uid.into(),
+            epoch,
+            b64_enc(&pt),
+            b64_enc(&s_priv),
+            Some(b64_enc(&nonce)),
+        ).unwrap();
+        let fresh_pt = decrypt_p2p_signal_core(
+            b64_enc(&cek),
+            dm_id.into(),
+            tx_id.into(),
+            sender_uid.into(),
+            epoch,
+            fresh_sig.nonce_b64,
+            fresh_sig.ciphertext_b64,
+            fresh_sig.sender_sig_b64,
+            b64_enc(&s_pub),
+        ).unwrap();
+        assert_eq!(b64_dec(&fresh_pt).unwrap(), pt);
 
         // CFP2 Chunks
         let c = &v["chunk_transfer"];

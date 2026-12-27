@@ -1,7 +1,8 @@
 import { emit, listen } from "@tauri-apps/api/event";
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { storeListMessages, storeLoadPreferences } from "../sdk/storeClient";
-import type { CachedMessage, ConversationRef } from "../types";
+import type { CachedMessage, ConversationRef, PagerPreferences } from "../types";
+import { applyThemeToDocument } from "../utils/modal";
 import { ChatView } from "./ChatView";
 
 export function PopoutApp() {
@@ -15,18 +16,48 @@ export function PopoutApp() {
   const [selfUserId, setSelfUserId] = useState("");
   const [serverName, setServerName] = useState(accountKey.split("|")[0] ?? "");
   const [customEmojis, setCustomEmojis] = useState<Map<string, string>>(new Map());
+  const [attachmentPreviews, setAttachmentPreviews] = useState<Map<string, string>>(new Map());
+  const themeModeRef = useRef<PagerPreferences["theme_mode"]>("system");
+  const uiScaleRef = useRef<number>(1.15);
+  const pendingActionsRef = useRef<
+    Map<string, { resolve: () => void; reject: (err: Error) => void; timer: number }>
+  >(new Map());
+
+  const dispatchPopoutAction = (eventName: string, payload: Record<string, unknown>): Promise<void> => {
+    const requestId =
+      typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    return new Promise<void>((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        pendingActionsRef.current.delete(requestId);
+        reject(new Error("Timed out waiting for main window response"));
+      }, 25_000);
+      pendingActionsRef.current.set(requestId, { resolve, reject, timer });
+      emit(eventName, { ...payload, requestId }).catch((err) => {
+        window.clearTimeout(timer);
+        pendingActionsRef.current.delete(requestId);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      });
+    });
+  };
 
   useEffect(() => {
+    const unsubs: Array<() => void> = [];
+
     void storeLoadPreferences().then((p) => {
-      document.documentElement.style.setProperty("--ui-scale", String(p.ui_scale));
-      if (p.theme_mode === "system") {
-        document.documentElement.dataset.theme = window.matchMedia?.("(prefers-color-scheme: dark)").matches
-          ? "dark"
-          : "light";
-      } else {
-        document.documentElement.dataset.theme = p.theme_mode;
-      }
+      themeModeRef.current = p.theme_mode;
+      uiScaleRef.current = p.ui_scale;
+      applyThemeToDocument(p);
     });
+
+    const mq = window.matchMedia?.("(prefers-color-scheme: dark)");
+    const onSystemThemeChange = () => {
+      if (themeModeRef.current === "system") {
+        applyThemeToDocument({ theme_mode: "system", ui_scale: uiScaleRef.current });
+      }
+    };
+    mq?.addEventListener("change", onSystemThemeChange);
 
     const reload = () => {
       void storeListMessages(accountKey, channelId, 500).then(setMessages).catch(() => {});
@@ -34,35 +65,101 @@ export function PopoutApp() {
     reload();
     void emit("popout-hello", { accountKey, channelId });
 
-    let unsubMsg: (() => void) | undefined;
-    let unsubMeta: (() => void) | undefined;
-    void listen<{ accountKey: string; channelId: string }>("popout-message-update", (ev) => {
-      if (ev.payload.accountKey === accountKey && ev.payload.channelId === channelId) {
-        reload();
-      }
-    }).then((fn) => (unsubMsg = fn));
+    void listen<{ theme_mode: PagerPreferences["theme_mode"]; ui_scale: number }>(
+      "prefs-updated",
+      (ev) => {
+        themeModeRef.current = ev.payload.theme_mode;
+        uiScaleRef.current = ev.payload.ui_scale;
+        applyThemeToDocument(ev.payload);
+      },
+    ).then((fn) => unsubs.push(fn));
+
+    void listen<{ accountKey: string; channelId: string; message?: CachedMessage }>(
+      "popout-message-update",
+      (ev) => {
+        if (ev.payload.accountKey !== accountKey || ev.payload.channelId !== channelId) return;
+        const msg = ev.payload.message;
+        if (!msg) {
+          reload();
+          return;
+        }
+        setMessages((prev) => {
+          const idx = prev.findIndex((m) => m.message_id === msg.message_id);
+          if (idx >= 0) {
+            const next = prev.slice();
+            next[idx] = msg;
+            return next;
+          }
+          const next = [...prev, msg];
+          return next.length > 500 ? next.slice(next.length - 500) : next;
+        });
+      },
+    ).then((fn) => unsubs.push(fn));
+
+    void listen<{ accountKey: string; channelId: string; messageId: string }>(
+      "popout-message-deleted",
+      (ev) => {
+        if (ev.payload.accountKey !== accountKey || ev.payload.channelId !== channelId) return;
+        setMessages((prev) => prev.filter((m) => m.message_id !== ev.payload.messageId));
+      },
+    ).then((fn) => unsubs.push(fn));
 
     void listen<{
       accountKey: string;
       selfUserId: string;
       serverName: string;
       customEmojis?: Record<string, string>;
+      attachmentPreviews?: Record<string, string>;
     }>(
       "popout-meta",
       (ev) => {
-        if (ev.payload.accountKey === accountKey) {
-          setSelfUserId(ev.payload.selfUserId);
-          setServerName(ev.payload.serverName);
-          if (ev.payload.customEmojis) {
-            setCustomEmojis(new Map(Object.entries(ev.payload.customEmojis)));
-          }
+        if (ev.payload.accountKey !== accountKey) return;
+        setSelfUserId(ev.payload.selfUserId);
+        setServerName(ev.payload.serverName);
+        if (ev.payload.customEmojis) {
+          setCustomEmojis(new Map(Object.entries(ev.payload.customEmojis)));
+        }
+        if (ev.payload.attachmentPreviews) {
+          setAttachmentPreviews(new Map(Object.entries(ev.payload.attachmentPreviews)));
         }
       },
-    ).then((fn) => (unsubMeta = fn));
+    ).then((fn) => unsubs.push(fn));
+
+    void listen<{ attachmentId: string; url: string }>(
+      "popout-preview-update",
+      (ev) => {
+        setAttachmentPreviews((prev) => {
+          if (prev.get(ev.payload.attachmentId) === ev.payload.url) return prev;
+          const next = new Map(prev);
+          next.set(ev.payload.attachmentId, ev.payload.url);
+          return next;
+        });
+      },
+    ).then((fn) => unsubs.push(fn));
+
+    void listen<{ requestId: string; ok: boolean; error?: string }>(
+      "popout-action-result",
+      (ev) => {
+        const pending = pendingActionsRef.current.get(ev.payload.requestId);
+        if (!pending) return;
+        window.clearTimeout(pending.timer);
+        pendingActionsRef.current.delete(ev.payload.requestId);
+        if (ev.payload.ok) {
+          pending.resolve();
+        } else {
+          pending.reject(new Error(ev.payload.error || "Action failed"));
+        }
+      },
+    ).then((fn) => unsubs.push(fn));
 
     return () => {
-      unsubMsg?.();
-      unsubMeta?.();
+      mq?.removeEventListener("change", onSystemThemeChange);
+      for (const [, p] of pendingActionsRef.current) {
+        window.clearTimeout(p.timer);
+        p.reject(new Error("Pop-out window closed"));
+      }
+      pendingActionsRef.current.clear();
+      for (const u of unsubs) u();
     };
   }, [accountKey, channelId]);
 
@@ -81,18 +178,25 @@ export function PopoutApp() {
         messages={messages}
         selfUserId={selfUserId}
         customEmojis={customEmojis}
+        attachmentPreviews={attachmentPreviews}
         isPopout
-        onSendMessage={async (body, replyToId) => {
-          await emit("popout-send-message", { accountKey, channelId, body, replyToId: replyToId ?? null });
-        }}
-        onEditMessage={async (messageId, body) => {
-          await emit("popout-edit-message", { accountKey, channelId, messageId, body });
-        }}
-        onDeleteMessage={async (messageId) => {
-          await emit("popout-delete-message", { accountKey, channelId, messageId });
-        }}
+        onSendMessage={(body, replyToId) =>
+          dispatchPopoutAction("popout-send-message", { accountKey, channelId, body, replyToId: replyToId ?? null })
+        }
+        onEditMessage={(messageId, body) =>
+          dispatchPopoutAction("popout-edit-message", { accountKey, channelId, messageId, body })
+        }
+        onDeleteMessage={(messageId) =>
+          dispatchPopoutAction("popout-delete-message", { accountKey, channelId, messageId })
+        }
         onStartCall={(video) => {
           void emit("popout-start-call", { accountKey, channelId, video, title });
+        }}
+        onSendFile={(p2p) => {
+          void emit("popout-send-file", { accountKey, channelId, p2p });
+        }}
+        onDownloadAttachment={(meta) => {
+          void emit("popout-download-attachment", { accountKey, channelId, meta });
         }}
       />
     </div>

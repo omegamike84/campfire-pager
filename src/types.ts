@@ -1,6 +1,7 @@
 import type { PresenceStatus } from "@campfire/sdk/browser";
 
 export type ThemeMode = "system" | "dark" | "light";
+export type LayoutMode = "full" | "compact";
 export type DoubleClickAction = "open_tab" | "pop_out";
 export type UnlockMode = "os_keyring" | "master_passphrase";
 export type ConnectionState = "connected" | "connecting" | "reconnecting" | "auth_required" | "offline";
@@ -8,6 +9,7 @@ export type DisplayPresence = PresenceStatus | "offline" | "unknown";
 
 export interface PagerPreferences {
   theme_mode: ThemeMode;
+  layout_mode: LayoutMode;
   ui_scale: number;
   minimize_to_tray: boolean;
   close_to_tray: boolean;
@@ -37,7 +39,8 @@ export interface PagerPreferences {
 
 export const DEFAULT_PREFERENCES: PagerPreferences = {
   theme_mode: "system",
-  ui_scale: 1.0,
+  layout_mode: "full",
+  ui_scale: 1.15,
   minimize_to_tray: true,
   close_to_tray: true,
   start_minimized: false,

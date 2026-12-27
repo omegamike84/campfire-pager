@@ -1,20 +1,24 @@
 import { useState } from "preact/hooks";
 import { b64Encode, utf8Encode, type DmThread } from "@campfire/sdk/browser";
 import type { AccountRuntimeState } from "../services/accountManager";
+import { useEscapeKey } from "../utils/modal";
 
 interface Props {
   accounts: AccountRuntimeState[];
   existingDm?: { accountKey: string; dm: DmThread } | null;
+  onEnsureChannelCek: (accountKey: string, channelId: string, isDm: boolean) => Promise<{ epoch: number; cek: Uint8Array }>;
+  onPersistAccount: (accountKey: string) => Promise<void>;
   onDone: () => void;
   onClose: () => void;
 }
 
-export function GroupDmModal({ accounts, existingDm, onDone, onClose }: Props) {
+export function GroupDmModal({ accounts, existingDm, onEnsureChannelCek, onPersistAccount, onDone, onClose }: Props) {
   const [accountKey, setAccountKey] = useState(existingDm?.accountKey ?? accounts[0]?.accountKey ?? "");
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [groupName, setGroupName] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  useEscapeKey(onClose);
 
   const acc = accounts.find((a) => a.accountKey === accountKey);
   const friends = acc?.friends.filter((f) => f.status === "accepted" && f.peer_user_id) ?? [];
@@ -33,18 +37,16 @@ export function GroupDmModal({ accounts, existingDm, onDone, onClose }: Props) {
     setError(null);
     try {
       const dm = await acc.client.createGroupDm(selectedIds);
+      const { cek } = await onEnsureChannelCek(acc.accountKey, dm.channel_id, true);
       if (groupName.trim()) {
-        const cek = acc.client.getLatestChannelCek(dm.channel_id)?.cek;
-        if (cek) {
-          const nonce = await acc.client.crypto.randomBytes(12);
-          const ct = await acc.client.crypto.aeadEncrypt(
-            cek,
-            nonce,
-            utf8Encode(groupName.trim()),
-            utf8Encode(`campfire-dm-name-v1|${dm.dm_id}`),
-          );
-          await acc.client.updateGroupDmName(dm.dm_id, b64Encode(ct), b64Encode(nonce)).catch(() => {});
-        }
+        const nonce = await acc.client.crypto.randomBytes(12);
+        const ct = await acc.client.crypto.aeadEncrypt(
+          cek,
+          nonce,
+          utf8Encode(groupName.trim()),
+          utf8Encode(`campfire-dm-name-v1|${dm.dm_id}`),
+        );
+        await acc.client.updateGroupDmName(dm.dm_id, b64Encode(ct), b64Encode(nonce)).catch(() => {});
       }
       onDone();
       onClose();
@@ -60,12 +62,7 @@ export function GroupDmModal({ accounts, existingDm, onDone, onClose }: Props) {
     setBusy(true);
     setError(null);
     try {
-      let latest = acc.client.getLatestChannelCek(existingDm.dm.channel_id);
-      if (!latest) {
-        await acc.client.fetchAndUnwrapEnvelopes(existingDm.dm.channel_id, 1);
-        latest = acc.client.getLatestChannelCek(existingDm.dm.channel_id);
-      }
-      if (!latest) throw new Error("Channel key unavailable for group rename");
+      const latest = await onEnsureChannelCek(acc.accountKey, existingDm.dm.channel_id, true);
       const nonce = await acc.client.crypto.randomBytes(12);
       const ct = await acc.client.crypto.aeadEncrypt(
         latest.cek,
@@ -87,6 +84,13 @@ export function GroupDmModal({ accounts, existingDm, onDone, onClose }: Props) {
     if (!acc || !existingDm) return;
     try {
       await acc.client.addGroupDmMember(existingDm.dm.dm_id, userId);
+      const latest = acc.client.getLatestChannelCek(existingDm.dm.channel_id);
+      if (latest) {
+        await acc.client
+          .wrapAndUploadCek(existingDm.dm.channel_id, latest.epoch, { cek: latest.cek, isDm: true })
+          .catch(() => {});
+        await onPersistAccount(acc.accountKey);
+      }
       onDone();
     } catch (err) {
       setError(String(err));
@@ -97,6 +101,15 @@ export function GroupDmModal({ accounts, existingDm, onDone, onClose }: Props) {
     if (!acc || !existingDm) return;
     try {
       await acc.client.removeGroupDmMember(existingDm.dm.dm_id, userId);
+      const latest = acc.client.getLatestChannelCek(existingDm.dm.channel_id);
+      const nextEpoch = Math.max(latest?.epoch ?? 0, existingDm.dm.current_key_epoch || 1) + 1;
+      try {
+        await acc.client.createEpoch(existingDm.dm.channel_id, nextEpoch, "group_dm_member_removed");
+        await acc.client.wrapAndUploadCek(existingDm.dm.channel_id, nextEpoch, { isDm: true });
+        await onPersistAccount(acc.accountKey);
+      } catch {
+        // another member may rotate concurrently
+      }
       onDone();
     } catch (err) {
       setError(String(err));
@@ -104,11 +117,19 @@ export function GroupDmModal({ accounts, existingDm, onDone, onClose }: Props) {
   };
 
   return (
-    <div class="modal-backdrop">
+    <div
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label={existingDm ? "Manage Group DM" : "New Group DM"}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
       <div class="panel-card modal-card">
         <div class="modal-header">
           <h2 class="panel-title">{existingDm ? "Manage Group DM" : "New Group DM"}</h2>
-          <button class="icon-btn" onClick={onClose}>×</button>
+          <button class="icon-btn" onClick={onClose} aria-label="Close">×</button>
         </div>
         {error && <div class="alert alert-danger">{error}</div>}
 
@@ -174,7 +195,7 @@ export function GroupDmModal({ accounts, existingDm, onDone, onClose }: Props) {
               />
             </label>
             <div class="tofu-title">Select Friends (2+)</div>
-            <div class="stack" style={{ maxHeight: "200px", overflowY: "auto" }}>
+            <div class="stack scroll-list">
               {friends.map((f) => (
                 <label class="checkbox-row" key={f.peer_user_id!}>
                   <input

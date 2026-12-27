@@ -1,10 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
-import { isE2EESupported } from "livekit-client";
 import type { DmThread, PresenceStatus } from "@campfire/sdk/browser";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { CallOverlay } from "./components/CallOverlay";
 import { ChatView } from "./components/ChatView";
+import { ConfirmModal } from "./components/ConfirmModal";
 import { ContextMenu, type ContextMenuItem } from "./components/ContextMenu";
 import { FingerprintModal } from "./components/FingerprintModal";
 import { GroupDmModal } from "./components/GroupDmModal";
@@ -25,7 +25,7 @@ import {
   storeUpsertMessages,
   storeUpsertMetaContact,
 } from "./sdk/storeClient";
-import { AccountManager, type AccountRuntimeState } from "./services/accountManager";
+import { AccountManager, isHttpStatus, type AccountRuntimeState } from "./services/accountManager";
 import { AvatarCache } from "./services/avatarCache";
 import { CallManager, type ActiveCallState } from "./services/callManager";
 import { EmojiCache } from "./services/emojiCache";
@@ -39,21 +39,40 @@ import {
   type CachedMessage,
   type ConversationRef,
   type KeystoreStatus,
+  type LayoutMode,
   type MessageBodyData,
   type MetaContact,
   type PagerPreferences,
   type SearchHit,
 } from "./types";
+import { formatByteSize } from "./utils/filename";
+import { applyThemeToDocument } from "./utils/modal";
 
-function applyTheme(prefs: PagerPreferences): void {
-  const root = document.documentElement;
-  root.style.setProperty("--ui-scale", String(prefs.ui_scale));
-  if (prefs.theme_mode === "system") {
-    const prefersDark = window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? true;
-    root.dataset.theme = prefersDark ? "dark" : "light";
-  } else {
-    root.dataset.theme = prefs.theme_mode;
-  }
+interface ConfirmDialogState {
+  title: string;
+  message: string;
+  detail?: string;
+  confirmLabel?: string;
+  cancelLabel?: string;
+  danger?: boolean;
+  onConfirm: () => void;
+  onCancel?: () => void;
+}
+
+interface KeyWarning {
+  id: string;
+  accountKey: string;
+  userId: string;
+  peerName: string;
+  detail: string;
+}
+
+function isMentioned(body: string, username: string): boolean {
+  const lower = body.toLowerCase();
+  if (/(^|[\s(])@everyone\b/.test(lower)) return true;
+  if (!username) return false;
+  const escaped = username.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(^|[\\s(])@${escaped}\\b`).test(lower);
 }
 
 export function App() {
@@ -65,6 +84,10 @@ export function App() {
   const p2pManager = useMemo(() => new P2pTransferManager(), []);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const pendingFileCtxRef = useRef<{ accountKey: string; channelId: string; p2p: boolean } | null>(null);
+  const activeConvKeyRef = useRef<string | null>(null);
+  const openConvsRef = useRef<ConversationRef[]>([]);
+  const popoutConvsRef = useRef<Set<string>>(new Set());
+  const attachmentPreviewsRef = useRef<Map<string, string>>(new Map());
   const [activeCall, setActiveCall] = useState<ActiveCallState | null>(null);
   const [incomingCall, setIncomingCall] = useState<{
     accountKey: string;
@@ -77,6 +100,8 @@ export function App() {
   const [keystore, setKeystore] = useState<KeystoreStatus | null>(null);
   const [prefs, setPrefs] = useState<PagerPreferences>(DEFAULT_PREFERENCES);
   const prefsRef = useRef<PagerPreferences>(DEFAULT_PREFERENCES);
+  const prefsLoadedRef = useRef(false);
+  const lastAppliedLayoutRef = useRef<LayoutMode | null>(null);
   const [accounts, setAccounts] = useState<AccountRuntimeState[]>([]);
   const [metaContacts, setMetaContacts] = useState<MetaContact[]>([]);
   const [showOnboarding, setShowOnboarding] = useState(false);
@@ -84,6 +109,8 @@ export function App() {
   const [groupDmModal, setGroupDmModal] = useState<{ open: boolean; existing?: { accountKey: string; dm: DmThread } | null }>({ open: false });
   const [mergeSeed, setMergeSeed] = useState<{ accountKey: string; peerUserId: string; handle: string; displayName: string } | null>(null);
   const [fingerprintTarget, setFingerprintTarget] = useState<{ accountKey: string; peerUserId: string; peerName: string; channelId?: string } | null>(null);
+  const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null);
+  const [keyWarnings, setKeyWarnings] = useState<KeyWarning[]>([]);
 
   const [openConvs, setOpenConvs] = useState<ConversationRef[]>([]);
   const [activeConvKey, setActiveConvKey] = useState<string | null>(null);
@@ -101,36 +128,64 @@ export function App() {
   };
 
   useEffect(() => {
+    activeConvKeyRef.current = activeConvKey;
+  }, [activeConvKey]);
+
+  useEffect(() => {
+    openConvsRef.current = openConvs;
+  }, [openConvs]);
+
+  useEffect(() => {
+    attachmentPreviewsRef.current = attachmentPreviews;
+  }, [attachmentPreviews]);
+
+  useEffect(() => {
     prefsRef.current = prefs;
-    applyTheme(prefs);
+    applyThemeToDocument(prefs);
+    void emit("prefs-updated", { theme_mode: prefs.theme_mode, ui_scale: prefs.ui_scale }).catch(() => {});
     void invoke("tray_set_behavior", {
       minimizeToTray: prefs.minimize_to_tray,
       closeToTray: prefs.close_to_tray,
     }).catch(() => {});
+    if (prefsLoadedRef.current && lastAppliedLayoutRef.current !== prefs.layout_mode) {
+      const prevLayout = lastAppliedLayoutRef.current;
+      lastAppliedLayoutRef.current = prefs.layout_mode;
+      if (prefs.layout_mode === "compact" || prevLayout === "compact") {
+        void invoke("set_main_window_layout_mode", { compact: prefs.layout_mode === "compact" }).catch(() => {});
+      }
+    }
   }, [prefs]);
 
   useEffect(() => {
     const mq = window.matchMedia?.("(prefers-color-scheme: dark)");
     const onChange = () => {
-      if (prefsRef.current.theme_mode === "system") applyTheme(prefsRef.current);
+      if (prefsRef.current.theme_mode === "system") applyThemeToDocument(prefsRef.current);
     };
     mq?.addEventListener("change", onChange);
     return () => mq?.removeEventListener("change", onChange);
   }, []);
 
-  // Boot probe & keystore status
+  useEffect(() => {
+    if (!incomingCall) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        const acc = manager.getAccount(incomingCall.accountKey);
+        if (acc) void acc.client.declineDmCall(incomingCall.dmId, incomingCall.callId).catch(() => {});
+        setIncomingCall(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [incomingCall, manager]);
+
+  // Boot probe & keystore status (direct feature detection avoids eager livekit-client import)
   useEffect(() => {
     let alive = true;
     void (async () => {
       const hasRtpScriptTransform = typeof (globalThis as any).RTCRtpScriptTransform === "function";
       const hasCreateEncodedStreams =
         typeof (globalThis as any).RTCRtpSender?.prototype?.createEncodedStreams === "function";
-      let livekitE2eeSupported = false;
-      try {
-        livekitE2eeSupported = isE2EESupported();
-      } catch {
-        livekitE2eeSupported = false;
-      }
+      const livekitE2eeSupported = hasRtpScriptTransform || hasCreateEncodedStreams;
       let rssKb = 0;
       try {
         rssKb = await invoke<number>("get_process_rss_kb");
@@ -154,6 +209,7 @@ export function App() {
       try {
         const [st, loadedPrefs] = await Promise.all([storeStatus(), storeLoadPreferences()]);
         if (!alive) return;
+        prefsLoadedRef.current = true;
         setPrefs(loadedPrefs);
         setKeystore(st);
         if (loadedPrefs.start_minimized) {
@@ -179,6 +235,67 @@ export function App() {
     };
   }, [manager, avatarCache, emojiCache, callManager, attachmentCache]);
 
+  const hydratePreviewsForMessages = (accountKey: string, channelId: string, list: CachedMessage[]) => {
+    const acc = manager.getAccount(accountKey);
+    if (!acc) return;
+    for (const m of list) {
+      try {
+        const parsed = JSON.parse(m.body_json) as Partial<MessageBodyData>;
+        const atts: AttachmentMeta[] = Array.isArray(parsed.attachments) ? parsed.attachments : [];
+        for (const att of atts) {
+          if (!att.preview_attachment_id) continue;
+          if (attachmentCache.getPreviewUrl(att.attachment_id)) continue;
+          void attachmentCache.fetchPreview(acc, channelId, att).then((url) => {
+            if (!url) return;
+            setAttachmentPreviews((prev) => {
+              if (prev.get(att.attachment_id) === url) return prev;
+              const next = new Map(prev);
+              next.set(att.attachment_id, url);
+              return next;
+            });
+            void emit("popout-preview-update", { attachmentId: att.attachment_id, url }).catch(() => {});
+          });
+        }
+      } catch {
+        // ignore non-JSON body
+      }
+    }
+  };
+
+  const upsertMessageInMemory = (cached: CachedMessage) => {
+    const key = `${cached.account_key}::${cached.channel_id}`;
+    setMessagesByConv((prev) => {
+      const existing = prev.get(key);
+      if (!existing) return prev;
+      const idx = existing.findIndex((m) => m.message_id === cached.message_id);
+      const nextList = idx >= 0
+        ? existing.map((m, i) => (i === idx ? cached : m))
+        : [...existing, cached];
+      const bounded = nextList.length > 500 ? nextList.slice(nextList.length - 500) : nextList;
+      const next = new Map(prev);
+      next.set(key, bounded);
+      return next;
+    });
+    hydratePreviewsForMessages(cached.account_key, cached.channel_id, [cached]);
+    void emit("popout-message-update", {
+      accountKey: cached.account_key,
+      channelId: cached.channel_id,
+      message: cached,
+    }).catch(() => {});
+  };
+
+  const removeMessageInMemory = (accountKey: string, channelId: string, messageId: string) => {
+    const key = `${accountKey}::${channelId}`;
+    setMessagesByConv((prev) => {
+      const existing = prev.get(key);
+      if (!existing) return prev;
+      const next = new Map(prev);
+      next.set(key, existing.filter((m) => m.message_id !== messageId));
+      return next;
+    });
+    void emit("popout-message-deleted", { accountKey, channelId, messageId }).catch(() => {});
+  };
+
   const reloadConversationMessages = async (accountKey: string, channelId: string) => {
     const cached = await storeListMessages(accountKey, channelId, 500).catch(() => []);
     setMessagesByConv((prev) => {
@@ -187,31 +304,7 @@ export function App() {
       return next;
     });
     void emit("popout-message-update", { accountKey, channelId }).catch(() => {});
-
-    const acc = manager.getAccount(accountKey);
-    if (acc) {
-      for (const m of cached) {
-        try {
-          const parsed = JSON.parse(m.body_json) as Partial<MessageBodyData>;
-          const atts: AttachmentMeta[] = Array.isArray(parsed.attachments) ? parsed.attachments : [];
-          for (const att of atts) {
-            if (!att.preview_attachment_id) continue;
-            if (attachmentCache.getPreviewUrl(att.attachment_id)) continue;
-            void attachmentCache.fetchPreview(acc, channelId, att).then((url) => {
-              if (!url) return;
-              setAttachmentPreviews((prev) => {
-                if (prev.get(att.attachment_id) === url) return prev;
-                const next = new Map(prev);
-                next.set(att.attachment_id, url);
-                return next;
-              });
-            });
-          }
-        } catch {
-          // ignore non-JSON body
-        }
-      }
-    }
+    hydratePreviewsForMessages(accountKey, channelId, cached);
   };
 
   const syncRemoteHistory = async (accountKey: string, channelId: string) => {
@@ -257,6 +350,7 @@ export function App() {
         selfUserId: acc.payload.user_id,
         serverName: acc.payload.server_name,
         customEmojis: Object.fromEntries(map.entries()),
+        attachmentPreviews: Object.fromEntries(attachmentPreviewsRef.current.entries()),
       }).catch(() => {});
     } catch {
       // keep cached history visible offline
@@ -266,11 +360,19 @@ export function App() {
   const sendMessage = async (accountKey: string, channelId: string, body: string, replyToId?: string | null) => {
     const acc = manager.getAccount(accountKey);
     if (!acc) throw new Error("Account disconnected");
-    if (!acc.client.getLatestChannelCek(channelId)) {
-      await acc.client.fetchAndUnwrapEnvelopes(channelId, 1).catch(() => 0);
-    }
+    await manager.ensureChannelCek(accountKey, channelId);
     const env = { v: 1, kind: "text" as const, body };
-    const sent = await acc.client.sendMessage(channelId, env, { replyToId: replyToId ?? undefined });
+    let sent: Record<string, any>;
+    try {
+      sent = await acc.client.sendMessage(channelId, env, { replyToId: replyToId ?? undefined });
+    } catch (err) {
+      if (isHttpStatus(err, 409)) {
+        await manager.ensureChannelCek(accountKey, channelId, { forceRefresh: true });
+        sent = await acc.client.sendMessage(channelId, env, { replyToId: replyToId ?? undefined });
+      } else {
+        throw err;
+      }
+    }
     const cached: CachedMessage = {
       account_key: accountKey,
       channel_id: channelId,
@@ -287,14 +389,17 @@ export function App() {
       verified: true,
     };
     await storeUpsertMessages([cached]);
-    await reloadConversationMessages(accountKey, channelId);
+    upsertMessageInMemory(cached);
   };
 
   const editMessage = async (accountKey: string, channelId: string, messageId: string, body: string) => {
     const acc = manager.getAccount(accountKey);
     if (!acc) throw new Error("Account disconnected");
-    const cur = await storeListMessages(accountKey, channelId, 500);
-    const target = cur.find((m) => m.message_id === messageId);
+    const convKey = `${accountKey}::${channelId}`;
+    const inMem = messagesByConv.get(convKey)?.find((m) => m.message_id === messageId);
+    const target = inMem
+      ? { ...inMem }
+      : (await storeListMessages(accountKey, channelId, 500)).find((m) => m.message_id === messageId);
     const epoch = target?.epoch ?? acc.client.getLatestChannelCek(channelId)?.epoch ?? 1;
     await acc.client.editMessage(channelId, messageId, { v: 1, kind: "text", body }, epoch);
     if (target) {
@@ -302,7 +407,7 @@ export function App() {
       target.search_text = body;
       target.edited_at = new Date().toISOString();
       await storeUpsertMessages([target]);
-      await reloadConversationMessages(accountKey, channelId);
+      upsertMessageInMemory(target);
     }
   };
 
@@ -311,7 +416,7 @@ export function App() {
     if (!acc) throw new Error("Account disconnected");
     await acc.client.deleteMessage(channelId, messageId);
     await storeDeleteCachedMessage(accountKey, channelId, messageId);
-    await reloadConversationMessages(accountKey, channelId);
+    removeMessageInMemory(accountKey, channelId, messageId);
   };
 
   // Hydrate accounts & events once unlocked
@@ -320,6 +425,25 @@ export function App() {
     const unsubs: Array<() => void> = [];
     unsubs.push(callManager.onChange(setActiveCall));
     unsubs.push(p2pManager.onChange(setTransfers));
+    unsubs.push(
+      p2pManager.onIncomingOffer((offer) => {
+        setConfirmDialog({
+          title: "Incoming Direct P2P File",
+          message: `${offer.senderName} wants to send you "${offer.filename}" (${formatByteSize(offer.sizeBytes)}) directly over encrypted P2P.`,
+          detail: `SHA-384: ${offer.sha384.slice(0, 32)}…`,
+          confirmLabel: "Accept & Download",
+          cancelLabel: "Decline",
+          onConfirm: () => {
+            setConfirmDialog(null);
+            void p2pManager.acceptOffer(offer.transferId).catch((err) => flashToast(`P2P error: ${String(err)}`));
+          },
+          onCancel: () => {
+            setConfirmDialog(null);
+            void p2pManager.declineOffer(offer.transferId);
+          },
+        });
+      }),
+    );
 
     void (async () => {
       const mcs = await storeListMetaContacts();
@@ -333,8 +457,30 @@ export function App() {
 
     const off = manager.onEvent((ev) => {
       if (ev.type === "accounts_changed") {
-        setAccounts([...manager.getAccounts()]);
+        const latest = manager.getAccounts();
+        setAccounts([...latest]);
+        // Keep open tab titles synced (e.g. after encrypted Group DM names decrypt).
+        setOpenConvs((prev) => {
+          let changed = false;
+          const next = prev.map((c) => {
+            if (c.kind !== "group_dm") return c;
+            const acc = latest.find((a) => a.accountKey === c.accountKey);
+            const dm = acc?.dms.find((d) => d.channel_id === c.channelId);
+            if (dm && dm.peer_display_name && dm.peer_display_name !== c.title) {
+              changed = true;
+              return { ...c, title: dm.peer_display_name };
+            }
+            return c;
+          });
+          return changed ? next : prev;
+        });
         void invoke("tray_set_unread_badge", { count: manager.getTotalUnreadCount() }).catch(() => {});
+      } else if (ev.type === "cek_updated") {
+        const key = `${ev.accountKey}::${ev.channelId}`;
+        const isOpenMain = openConvsRef.current.some((c) => `${c.accountKey}::${c.channelId}` === key);
+        if (isOpenMain || popoutConvsRef.current.has(key)) {
+          void syncRemoteHistory(ev.accountKey, ev.channelId);
+        }
       } else if (ev.type === "presence_change") {
         if (ev.previous === "offline" && ev.next && ev.next !== "offline") {
           playCue(prefsRef.current, "buddy_online");
@@ -354,19 +500,42 @@ export function App() {
           });
         }
       } else if (ev.type === "message") {
-        void reloadConversationMessages(ev.accountKey, ev.channelId);
+        upsertMessageInMemory(ev.cached);
         const acc = manager.getAccount(ev.accountKey);
         if (acc && ev.message.author_id !== acc.payload.user_id) {
-          playCue(prefsRef.current, "message");
-          const body = typeof ev.message.envelope.body === "string" ? ev.message.envelope.body : "New message";
-          void maybeNotify(prefsRef.current, "dm", acc.payload.server_name, body);
+          const convKey = `${ev.accountKey}::${ev.channelId}`;
+          const isFocusedActive = document.hasFocus() && activeConvKeyRef.current === convKey;
+          if (!isFocusedActive) {
+            const body = typeof ev.message.envelope.body === "string" ? ev.message.envelope.body : "New message";
+            const dm = acc.dms.find((d) => d.channel_id === ev.channelId);
+            if (dm) {
+              if (!dm.muted) {
+                playCue(prefsRef.current, "message");
+                const title = `${ev.cached.author_name} (${acc.payload.server_name})`;
+                void maybeNotify(prefsRef.current, "dm", title, body);
+              }
+            } else {
+              const ch = acc.channels.find((c) => c.id === ev.channelId);
+              const rs = acc.readStates.get(ev.channelId);
+              if (ch && !rs?.muted && isMentioned(body, acc.payload.username)) {
+                playCue(prefsRef.current, "message");
+                const title = `#${ch.name} · ${ev.cached.author_name} (${acc.payload.server_name})`;
+                void maybeNotify(prefsRef.current, "mention", title, body);
+              }
+            }
+          }
         }
       } else if (ev.type === "message_deleted") {
         void storeDeleteCachedMessage(ev.accountKey, ev.channelId, ev.messageId).then(() =>
-          reloadConversationMessages(ev.accountKey, ev.channelId),
+          removeMessageInMemory(ev.accountKey, ev.channelId, ev.messageId),
         );
       } else if (ev.type === "key_changed") {
-        flashToast(`Security warning: key changed for peer ${ev.userId}`);
+        const id = `${ev.accountKey}::${ev.userId}::${ev.newFp}`;
+        setKeyWarnings((prev) =>
+          prev.some((w) => w.id === id)
+            ? prev
+            : [...prev, { id, accountKey: ev.accountKey, userId: ev.userId, peerName: ev.peerName, detail: ev.detail }],
+        );
       } else if (ev.type === "dm_call") {
         const et = String(ev.payload.event_type ?? "");
         const acc = manager.getAccount(ev.accountKey);
@@ -401,15 +570,19 @@ export function App() {
     }).then((fn) => unsubs.push(fn));
 
     void listen<{ accountKey: string; channelId: string }>("popout-hello", (ev) => {
-      const acc = manager.getAccount(ev.payload.accountKey);
+      const { accountKey, channelId } = ev.payload;
+      popoutConvsRef.current.add(`${accountKey}::${channelId}`);
+      const acc = manager.getAccount(accountKey);
       if (acc) {
-        const emojiMap = emojiCache.getServerMap(ev.payload.accountKey);
+        const emojiMap = emojiCache.getServerMap(accountKey);
         void emit("popout-meta", {
-          accountKey: ev.payload.accountKey,
+          accountKey,
           selfUserId: acc.payload.user_id,
           serverName: acc.payload.server_name,
           customEmojis: Object.fromEntries(emojiMap.entries()),
+          attachmentPreviews: Object.fromEntries(attachmentPreviewsRef.current.entries()),
         });
+        void syncRemoteHistory(accountKey, channelId);
       }
     }).then((fn) => unsubs.push(fn));
 
@@ -426,30 +599,68 @@ export function App() {
       },
     ).then((fn) => unsubs.push(fn));
 
-    void listen<{ accountKey: string; channelId: string; body: string; replyToId: string | null }>(
+    void listen<{ accountKey: string; channelId: string; p2p: boolean }>(
+      "popout-send-file",
+      (ev) => {
+        void invoke("tray_show_main").catch(() => {});
+        triggerFilePicker(ev.payload.accountKey, ev.payload.channelId, ev.payload.p2p);
+      },
+    ).then((fn) => unsubs.push(fn));
+
+    void listen<{ accountKey: string; channelId: string; meta: AttachmentMeta }>(
+      "popout-download-attachment",
+      (ev) => {
+        const acc = manager.getAccount(ev.payload.accountKey);
+        if (!acc) return;
+        void attachmentCache.downloadAndSave(acc, ev.payload.channelId, ev.payload.meta).catch((err) => flashToast(String(err)));
+      },
+    ).then((fn) => unsubs.push(fn));
+
+    void listen<{ requestId?: string; accountKey: string; channelId: string; body: string; replyToId: string | null }>(
       "popout-send-message",
       (ev) => {
-        void sendMessage(ev.payload.accountKey, ev.payload.channelId, ev.payload.body, ev.payload.replyToId).catch(
-          (err) => flashToast(String(err)),
-        );
+        const { requestId, accountKey, channelId, body, replyToId } = ev.payload;
+        void sendMessage(accountKey, channelId, body, replyToId)
+          .then(() => {
+            if (requestId) void emit("popout-action-result", { requestId, ok: true }).catch(() => {});
+          })
+          .catch((err) => {
+            const msg = String(err);
+            flashToast(msg);
+            if (requestId) void emit("popout-action-result", { requestId, ok: false, error: msg }).catch(() => {});
+          });
       },
     ).then((fn) => unsubs.push(fn));
 
-    void listen<{ accountKey: string; channelId: string; messageId: string; body: string }>(
+    void listen<{ requestId?: string; accountKey: string; channelId: string; messageId: string; body: string }>(
       "popout-edit-message",
       (ev) => {
-        void editMessage(ev.payload.accountKey, ev.payload.channelId, ev.payload.messageId, ev.payload.body).catch(
-          (err) => flashToast(String(err)),
-        );
+        const { requestId, accountKey, channelId, messageId, body } = ev.payload;
+        void editMessage(accountKey, channelId, messageId, body)
+          .then(() => {
+            if (requestId) void emit("popout-action-result", { requestId, ok: true }).catch(() => {});
+          })
+          .catch((err) => {
+            const msg = String(err);
+            flashToast(msg);
+            if (requestId) void emit("popout-action-result", { requestId, ok: false, error: msg }).catch(() => {});
+          });
       },
     ).then((fn) => unsubs.push(fn));
 
-    void listen<{ accountKey: string; channelId: string; messageId: string }>(
+    void listen<{ requestId?: string; accountKey: string; channelId: string; messageId: string }>(
       "popout-delete-message",
       (ev) => {
-        void deleteMessage(ev.payload.accountKey, ev.payload.channelId, ev.payload.messageId).catch(
-          (err) => flashToast(String(err)),
-        );
+        const { requestId, accountKey, channelId, messageId } = ev.payload;
+        void deleteMessage(accountKey, channelId, messageId)
+          .then(() => {
+            if (requestId) void emit("popout-action-result", { requestId, ok: true }).catch(() => {});
+          })
+          .catch((err) => {
+            const msg = String(err);
+            flashToast(msg);
+            if (requestId) void emit("popout-action-result", { requestId, ok: false, error: msg }).catch(() => {});
+          });
       },
     ).then((fn) => unsubs.push(fn));
 
@@ -467,7 +678,9 @@ export function App() {
   };
 
   const openConversation = (conv: ConversationRef, forcePopout = false) => {
-    if (forcePopout) {
+    const shouldPopout = forcePopout || prefsRef.current.layout_mode === "compact";
+    if (shouldPopout) {
+      popoutConvsRef.current.add(`${conv.accountKey}::${conv.channelId}`);
       void syncRemoteHistory(conv.accountKey, conv.channelId);
       void invoke("open_popout_window", {
         popoutId: `${conv.channelId.slice(0, 24)}`,
@@ -551,8 +764,8 @@ export function App() {
         flashToast("Direct P2P transfers require an online 1:1 DM.");
         return;
       }
-      const epoch = acc.client.getLatestChannelCek(ctx.channelId)?.epoch ?? dm.current_key_epoch ?? 1;
       try {
+        const { epoch } = await manager.ensureChannelCek(ctx.accountKey, ctx.channelId, { isDm: true });
         await p2pManager.sendFileDirect(acc, dm.dm_id, dm.peer_id, epoch, file);
       } catch (err) {
         flashToast(`P2P transfer failed: ${String(err)}`);
@@ -565,21 +778,58 @@ export function App() {
       if (res.suggestP2p) {
         const peerFriend = dm && !dm.is_group ? acc.friends.find((f) => f.peer_user_id === dm.peer_id) : undefined;
         if (dm && peerFriend && peerFriend.presence && peerFriend.presence !== "offline") {
-          const ok = window.confirm(
-            `"${file.name}" exceeds the server upload limit. Send it directly to ${dm.peer_display_name} via encrypted P2P instead?`,
-          );
-          if (ok) {
-            const epoch = acc.client.getLatestChannelCek(ctx.channelId)?.epoch ?? dm.current_key_epoch ?? 1;
-            await p2pManager.sendFileDirect(acc, dm.dm_id, dm.peer_id, epoch, file);
-          }
+          setConfirmDialog({
+            title: "File Exceeds Server Limit",
+            message: `"${file.name}" (${formatByteSize(file.size)}) exceeds the server upload limit. Send it directly to ${dm.peer_display_name} via encrypted P2P instead?`,
+            confirmLabel: "Send via P2P",
+            onConfirm: () => {
+              setConfirmDialog(null);
+              void (async () => {
+                try {
+                  const { epoch } = await manager.ensureChannelCek(ctx.accountKey, ctx.channelId, { isDm: true });
+                  await p2pManager.sendFileDirect(acc, dm.dm_id, dm.peer_id, epoch, file);
+                } catch (err) {
+                  flashToast(`P2P transfer failed: ${String(err)}`);
+                }
+              })();
+            },
+          });
         } else {
           flashToast("File exceeds server upload limit and peer is offline for direct P2P.");
         }
         return;
       }
       if (res.meta) {
+        await manager.ensureChannelCek(ctx.accountKey, ctx.channelId);
         const env = { v: 1, kind: "text" as const, body: `📎 Sent file: ${res.meta.filename}`, attachments: [res.meta] };
-        await acc.client.sendMessage(ctx.channelId, env as any);
+        let sent: Record<string, any>;
+        try {
+          sent = await acc.client.sendMessage(ctx.channelId, env as any);
+        } catch (err) {
+          if (isHttpStatus(err, 409)) {
+            await manager.ensureChannelCek(ctx.accountKey, ctx.channelId, { forceRefresh: true });
+            sent = await acc.client.sendMessage(ctx.channelId, env as any);
+          } else {
+            throw err;
+          }
+        }
+        const cached: CachedMessage = {
+          account_key: ctx.accountKey,
+          channel_id: ctx.channelId,
+          message_id: String(sent.id ?? crypto.randomUUID()),
+          author_id: acc.payload.user_id,
+          author_name: acc.payload.display_name || acc.payload.username,
+          epoch: Number(sent.epoch ?? acc.client.getLatestChannelCek(ctx.channelId)?.epoch ?? 1),
+          created_at: String(sent.created_at ?? new Date().toISOString()),
+          edited_at: null,
+          reply_to_id: null,
+          message_type: "text",
+          body_json: JSON.stringify(env),
+          search_text: env.body,
+          verified: true,
+        };
+        await storeUpsertMessages([cached]);
+        upsertMessageInMemory(cached);
         flashToast(`Sent encrypted attachment: ${res.meta.filename}`);
       }
     } catch (err) {
@@ -604,10 +854,136 @@ export function App() {
   const activeMeta = activeConv?.metaContactId
     ? metaContacts.find((m) => m.id === activeConv.metaContactId)
     : undefined;
+  const isCompact = prefs.layout_mode === "compact";
   const fpAcc = fingerprintTarget ? manager.getAccount(fingerprintTarget.accountKey) : undefined;
 
+  const statusBannersAndMedia = (
+    <>
+      {keyWarnings.map((w) => (
+        <div class="alert alert-danger alert-banner row-between" key={w.id}>
+          <span>
+            <strong>Security Warning — Key Changed ({w.peerName}):</strong> {w.detail}
+          </span>
+          <div class="row-start">
+            {w.userId && (
+              <button
+                class="btn"
+                onClick={() =>
+                  setFingerprintTarget({
+                    accountKey: w.accountKey,
+                    peerUserId: w.userId,
+                    peerName: w.peerName,
+                  })
+                }
+              >
+                Verify Fingerprint
+              </button>
+            )}
+            <button
+              class="icon-btn"
+              aria-label="Dismiss security warning"
+              onClick={() => setKeyWarnings((prev) => prev.filter((item) => item.id !== w.id))}
+            >
+              ×
+            </button>
+          </div>
+        </div>
+      ))}
+      {accounts
+        .filter((a) => a.missingHistoricalKeysNotice && !dismissedHistKeys.has(a.accountKey))
+        .map((a) => (
+          <div class="alert alert-warning alert-banner row-between" key={`hist-${a.accountKey}`}>
+            <span>
+              <strong>{a.payload.server_name}:</strong> Older messages need an existing logged-in device to share historical epoch keys.
+            </span>
+            <button
+              class="icon-btn"
+              aria-label="Dismiss notice"
+              onClick={() => setDismissedHistKeys((prev) => new Set(prev).add(a.accountKey))}
+            >
+              ×
+            </button>
+          </div>
+        ))}
+      {activeCall && (
+        <CallOverlay
+          call={activeCall}
+          preferredDevices={{
+            input: prefs.input_device,
+            output: prefs.output_device,
+            video: prefs.video_device,
+          }}
+          onToggleMic={() => void callManager.toggleMic()}
+          onToggleCam={() => void callManager.toggleCamera()}
+          onEndCall={() => void callManager.leaveCall(manager.getAccount(activeCall.accountKey))}
+          onSwitchDevice={(kind, deviceId, label) => {
+            void callManager.switchDevice(kind, deviceId).catch((err) => flashToast(String(err)));
+            if (kind === "audioinput") updatePrefs({ input_device: label });
+            if (kind === "audiooutput") updatePrefs({ output_device: label });
+            if (kind === "videoinput") updatePrefs({ video_device: label });
+          }}
+          onPopOut={() => {
+            const acc = manager.getAccount(activeCall.accountKey);
+            const dm = acc?.dms.find((d) => d.dm_id === activeCall.dmId);
+            if (dm) {
+              openConversation(
+                {
+                  accountKey: activeCall.accountKey,
+                  channelId: dm.channel_id,
+                  kind: dm.is_group ? "group_dm" : "dm",
+                  title: activeCall.title,
+                  serverName: acc?.payload.server_name ?? "",
+                },
+                true,
+              );
+            }
+          }}
+        />
+      )}
+    </>
+  );
+
+  const transferBar = transfers.length > 0 && (
+    <div class="transfer-bar">
+      {transfers.map((t) => {
+        const pct = t.bytesTotal > 0 ? Math.min(100, Math.round((t.bytesDone / t.bytesTotal) * 100)) : 0;
+        return (
+          <div key={t.transferId} class="transfer-item">
+            <div class="row-between small">
+              <span>
+                {t.direction === "send" ? "↑" : "↓"} P2P {t.filename} ({t.status}
+                {t.error ? `: ${t.error}` : ""})
+              </span>
+              {(t.status === "negotiating" || t.status === "transferring") && (
+                <button class="icon-btn" onClick={() => p2pManager.cancel(t.transferId)}>
+                  Cancel
+                </button>
+              )}
+            </div>
+            <progress class="progress-native" value={pct} max={100} />
+          </div>
+        );
+      })}
+    </div>
+  );
+
+  const fileInputEl = (
+    <input
+      ref={fileInputRef}
+      type="file"
+      class="sr-hidden"
+      onChange={(e) => {
+        const input = e.target as HTMLInputElement;
+        const file = input.files?.[0];
+        input.value = "";
+        if (file) void handleFileChosen(file);
+      }}
+    />
+  );
+
   return (
-    <div class="app-shell">
+    <div class={isCompact ? "app-shell compact-mode" : "app-shell"}>
+      <div class={isCompact ? "compact-column" : "sidebar-host"}>
       <Sidebar
         accounts={accounts}
         metaContacts={metaContacts}
@@ -651,14 +1027,34 @@ export function App() {
         onRemoveFriend={async (accountKey, peerUserId) => {
           const acc = manager.getAccount(accountKey);
           if (!acc) return;
-          await acc.client.removeFriend(peerUserId);
-          await manager.refreshDirectoryState(accountKey);
+          const friend = acc.friends.find((f) => f.peer_user_id === peerUserId);
+          const name = friend?.display_name || friend?.peer_handle || "this friend";
+          setConfirmDialog({
+            title: "Remove Friend",
+            message: `Remove ${name} from your friend list on ${acc.payload.server_name}?`,
+            confirmLabel: "Remove",
+            danger: true,
+            onConfirm: () => {
+              setConfirmDialog(null);
+              void acc.client.removeFriend(peerUserId).then(() => manager.refreshDirectoryState(accountKey));
+            },
+          });
         }}
         onBlockUser={async (accountKey, peerUserId) => {
           const acc = manager.getAccount(accountKey);
           if (!acc) return;
-          await acc.client.blockUser(peerUserId);
-          await manager.refreshDirectoryState(accountKey);
+          const friend = acc.friends.find((f) => f.peer_user_id === peerUserId);
+          const name = friend?.display_name || friend?.peer_handle || "this user";
+          setConfirmDialog({
+            title: "Block User",
+            message: `Block ${name} on ${acc.payload.server_name}? They will no longer be able to contact you on this server.`,
+            confirmLabel: "Block",
+            danger: true,
+            onConfirm: () => {
+              setConfirmDialog(null);
+              void acc.client.blockUser(peerUserId).then(() => manager.refreshDirectoryState(accountKey));
+            },
+          });
         }}
         onToggleMute={async (accountKey, channelId, muted) => {
           const acc = manager.getAccount(accountKey);
@@ -672,6 +1068,10 @@ export function App() {
           await acc.client.markChannelRead(channelId);
           await manager.updateReadStateLocal(accountKey, channelId, 0);
         }}
+        onDmCreated={async (accountKey, channelId) => {
+          await manager.refreshDirectoryState(accountKey);
+          await manager.ensureChannelCek(accountKey, channelId, { isDm: true }).catch(() => {});
+        }}
         onLeaveGroupDm={async (accountKey, dmId) => {
           const acc = manager.getAccount(accountKey);
           if (!acc || !acc.payload.user_id) return;
@@ -679,64 +1079,19 @@ export function App() {
           await manager.refreshDirectoryState(accountKey);
         }}
       />
-
-      <main class="canvas">
-        <input
-          ref={fileInputRef}
-          type="file"
-          style={{ display: "none" }}
-          onChange={(e) => {
-            const input = e.target as HTMLInputElement;
-            const file = input.files?.[0];
-            input.value = "";
-            if (file) void handleFileChosen(file);
-          }}
-        />
-        {accounts
-          .filter((a) => a.missingHistoricalKeysNotice && !dismissedHistKeys.has(a.accountKey))
-          .map((a) => (
-            <div class="alert alert-warning row-between" style={{ margin: "6px 10px 0" }} key={`hist-${a.accountKey}`}>
-              <span>
-                <strong>{a.payload.server_name}:</strong> Older messages need an existing logged-in device to share historical epoch keys.
-              </span>
-              <button
-                class="icon-btn"
-                onClick={() => setDismissedHistKeys((prev) => new Set(prev).add(a.accountKey))}
-              >
-                ×
-              </button>
-            </div>
-          ))}
-        {activeCall && (
-          <CallOverlay
-            call={activeCall}
-            onToggleMic={() => void callManager.toggleMic()}
-            onToggleCam={() => void callManager.toggleCamera()}
-            onEndCall={() => void callManager.leaveCall(manager.getAccount(activeCall.accountKey))}
-            onSwitchDevice={(kind, deviceId, label) => {
-              void callManager.switchDevice(kind, deviceId).catch((err) => flashToast(String(err)));
-              if (kind === "audioinput") updatePrefs({ input_device: label });
-              if (kind === "audiooutput") updatePrefs({ output_device: label });
-              if (kind === "videoinput") updatePrefs({ video_device: label });
-            }}
-            onPopOut={() => {
-              const acc = manager.getAccount(activeCall.accountKey);
-              const dm = acc?.dms.find((d) => d.dm_id === activeCall.dmId);
-              if (dm) {
-                openConversation(
-                  {
-                    accountKey: activeCall.accountKey,
-                    channelId: dm.channel_id,
-                    kind: dm.is_group ? "group_dm" : "dm",
-                    title: activeCall.title,
-                    serverName: acc?.payload.server_name ?? "",
-                  },
-                  true,
-                );
-              }
-            }}
-          />
+        {isCompact && (
+          <div class="compact-dock">
+            {fileInputEl}
+            {statusBannersAndMedia}
+            {transferBar}
+          </div>
         )}
+      </div>
+
+      {!isCompact && (
+      <main class="canvas">
+        {fileInputEl}
+        {statusBannersAndMedia}
         {openConvs.length > 0 && (
           <div class="conv-tabs">
             {openConvs.map((c) => {
@@ -746,6 +1101,7 @@ export function App() {
                   <span>{c.title}</span>
                   <button
                     class="conv-tab-close"
+                    aria-label={`Close ${c.title}`}
                     onClick={(e) => {
                       e.stopPropagation();
                       const next = openConvs.filter((x) => `${x.accountKey}::${x.channelId}` !== key);
@@ -827,7 +1183,10 @@ export function App() {
             )}
           </div>
         )}
+
+        {transferBar}
       </main>
+      )}
 
       {showOnboarding && (
         <OnboardingModal
@@ -845,7 +1204,19 @@ export function App() {
           accounts={accounts}
           onUpdatePrefs={updatePrefs}
           onKeystoreChange={setKeystore}
-          onRemoveAccount={(ak) => void manager.removeAccount(ak)}
+          onRemoveAccount={(ak) => {
+            const acc = manager.getAccount(ak);
+            setConfirmDialog({
+              title: "Remove Account",
+              message: `Remove ${acc ? `${acc.payload.username} @ ${acc.payload.server_name}` : ak} from this device? Local cached messages and keys for this account will be deleted.`,
+              confirmLabel: "Remove Account",
+              danger: true,
+              onConfirm: () => {
+                setConfirmDialog(null);
+                void manager.removeAccount(ak);
+              },
+            });
+          }}
           onToggleAccount={(ak, en) => void manager.setAccountEnabled(ak, en)}
           onAccountPresenceOverride={(ak, st) => void manager.setAccountPresenceOverride(ak, st)}
           onLockNow={() => {
@@ -863,6 +1234,10 @@ export function App() {
         <GroupDmModal
           accounts={accounts}
           existingDm={groupDmModal.existing}
+          onEnsureChannelCek={(accountKey, channelId, isDm) =>
+            manager.ensureChannelCek(accountKey, channelId, { isDm })
+          }
+          onPersistAccount={(accountKey) => manager.persistAccount(accountKey)}
           onDone={() => {
             for (const a of accounts) void manager.refreshDirectoryState(a.accountKey);
           }}
@@ -894,29 +1269,25 @@ export function App() {
         />
       )}
 
-      {transfers.length > 0 && (
-        <div class="transfer-bar" style={{ position: "fixed", left: "276px", right: "16px", bottom: "12px", border: "1px solid var(--border-subtle)", borderRadius: "8px", zIndex: 70 }}>
-          {transfers.map((t) => {
-            const pct = t.bytesTotal > 0 ? Math.round((t.bytesDone / t.bytesTotal) * 100) : 0;
-            return (
-              <div key={t.transferId} class="stack" style={{ gap: "2px" }}>
-                <div class="row-between small">
-                  <span>{t.direction === "send" ? "↑" : "↓"} P2P {t.filename} ({t.status}{t.error ? `: ${t.error}` : ""})</span>
-                  {(t.status === "negotiating" || t.status === "transferring") && (
-                    <button class="icon-btn" onClick={() => p2pManager.cancel(t.transferId)}>Cancel</button>
-                  )}
-                </div>
-                <div class="progress-track">
-                  <div class="progress-fill" style={{ width: `${pct}%` }} />
-                </div>
-              </div>
-            );
-          })}
-        </div>
+      {confirmDialog && (
+        <ConfirmModal
+          title={confirmDialog.title}
+          message={confirmDialog.message}
+          detail={confirmDialog.detail}
+          confirmLabel={confirmDialog.confirmLabel}
+          cancelLabel={confirmDialog.cancelLabel}
+          danger={confirmDialog.danger}
+          onConfirm={confirmDialog.onConfirm}
+          onCancel={() => {
+            const cb = confirmDialog.onCancel;
+            setConfirmDialog(null);
+            cb?.();
+          }}
+        />
       )}
 
       {incomingCall && (
-        <div class="modal-backdrop">
+        <div class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Incoming Call">
           <div class="panel-card modal-card">
             <h2 class="panel-title">Incoming {incomingCall.isVideo ? "Video" : "Audio"} Call</h2>
             <p class="muted">{incomingCall.callerName} is calling you with PQ/SFrame E2EE.</p>
@@ -933,6 +1304,7 @@ export function App() {
               </button>
               <button
                 class="btn btn-primary"
+                autoFocus
                 onClick={() => {
                   const cur = incomingCall;
                   setIncomingCall(null);

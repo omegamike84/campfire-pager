@@ -1,9 +1,53 @@
 //! Independent pop-out chat/call windows anchored to the main session core.
 
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+use std::sync::Mutex;
+use tauri::{AppHandle, LogicalSize, Manager, State, WebviewUrl, WebviewWindowBuilder};
+
+#[derive(Default)]
+pub struct WindowLayoutState {
+    pub last_full_size: Mutex<Option<(f64, f64)>>,
+}
+
+#[tauri::command]
+pub fn set_main_window_layout_mode(
+    window: tauri::WebviewWindow,
+    state: State<'_, WindowLayoutState>,
+    compact: bool,
+) -> Result<(), String> {
+    crate::require_main_window(&window)?;
+    let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+    let current = window
+        .inner_size()
+        .map(|s| (s.width as f64 / scale, s.height as f64 / scale))
+        .unwrap_or((980.0, 680.0));
+
+    if compact {
+        if current.0 > 440.0 {
+            if let Ok(mut saved) = state.last_full_size.lock() {
+                *saved = Some(current);
+            }
+        }
+        let target_h = current.1.clamp(520.0, 900.0);
+        let _ = window.set_min_size(Some(LogicalSize::new(280.0, 440.0)));
+        let _ = window.set_size(LogicalSize::new(340.0, target_h));
+    } else {
+        let saved = state.last_full_size.lock().ok().and_then(|g| *g);
+        let _ = window.set_min_size(Some(LogicalSize::new(680.0, 480.0)));
+        let (target_w, target_h) = match saved {
+            Some((w, h)) => (w.max(760.0), h.max(520.0)),
+            None if current.0 < 680.0 => (980.0, current.1.max(680.0)),
+            None => (current.0.max(760.0), current.1.max(520.0)),
+        };
+        if current.0 < 680.0 || saved.is_some() {
+            let _ = window.set_size(LogicalSize::new(target_w, target_h));
+        }
+    }
+    Ok(())
+}
 
 #[tauri::command]
 pub async fn open_popout_window(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     popout_id: String,
     title: String,
@@ -11,6 +55,7 @@ pub async fn open_popout_window(
     channel_id: String,
     kind: String,
 ) -> Result<(), String> {
+    crate::require_main_window(&window)?;
     let safe_id: String = popout_id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')

@@ -1,18 +1,25 @@
 //! Ephemeral `127.0.0.1:0` loopback WebSocket proxy for self-signed LAN LiveKit hosts.
 //!
 //! Only activated when joining a DM call whose parent Campfire server has a custom CA PEM
-//! configured. Immediately aborted and dropped when the call exits.
+//! configured. Requires a per-call 256-bit capability token in the upgrade path, preserves
+//! the remaining path and query string (`/rtc?access_token=...`), bounds concurrent sockets,
+//! and is immediately aborted and dropped when the call exits.
 
-use crate::net::{build_rustls_client_config_pub, origin_key_pub, NetState};
+use crate::net::{build_rustls_client_config_pub, origin_key_pub, validate_safe_origin_pub, NetState};
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::Arc;
+use subtle::ConstantTimeEq;
 use tauri::State;
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::http::StatusCode;
 use url::Url;
+
+const MAX_CONCURRENT_PROXY_CONNS: usize = 4;
 
 pub struct ProxyState {
     handles: Mutex<HashMap<String, JoinHandle<()>>>,
@@ -40,16 +47,54 @@ fn validate_target_wss(target: &str) -> Result<Url, String> {
     if parsed.host_str().is_none() {
         return Err("Target LiveKit URL missing host".into());
     }
+    let _ = validate_safe_origin_pub(target)?;
     Ok(parsed)
+}
+
+fn parse_and_rewrite_proxy_uri(
+    req_path_and_query: &str,
+    cap_token: &str,
+    target_base: &Url,
+) -> Result<Url, String> {
+    let (raw_path, raw_query) = match req_path_and_query.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (req_path_and_query, None),
+    };
+    let stripped = raw_path
+        .strip_prefix('/')
+        .ok_or_else(|| "Proxy request path must start with '/'".to_string())?;
+    let (token_seg, rest_path) = match stripped.split_once('/') {
+        Some((seg, rest)) => (seg, Some(rest)),
+        None => (stripped, None),
+    };
+    let token_ok = token_seg.len() == cap_token.len()
+        && bool::from(token_seg.as_bytes().ct_eq(cap_token.as_bytes()));
+    if !token_ok {
+        return Err("Unauthorized proxy capability token".into());
+    }
+
+    let mut upstream = target_base.clone();
+    if let Some(rest) = rest_path {
+        if !rest.is_empty() {
+            let base_path = upstream.path().trim_end_matches('/');
+            upstream.set_path(&format!("{base_path}/{rest}"));
+        }
+    }
+    if let Some(q) = raw_query {
+        upstream.set_query(Some(q));
+    }
+    Ok(upstream)
 }
 
 #[tauri::command]
 pub async fn proxy_start_wss(
+    window: tauri::WebviewWindow,
     net: State<'_, NetState>,
     proxy_state: State<'_, ProxyState>,
     target_wss_url: String,
     server_url: String,
 ) -> Result<ProxyStartResult, String> {
+    crate::require_main_window(&window)?;
     let target = validate_target_wss(&target_wss_url)?;
     let origin = origin_key_pub(&server_url)?;
     let ca_pem = net.get_ca_pem(&origin).await;
@@ -57,6 +102,9 @@ pub async fn proxy_start_wss(
         return Err("Loopback WSS proxy is only enabled for servers with a custom CA PEM".into());
     }
     let tls_cfg = build_rustls_client_config_pub(ca_pem.as_deref())?;
+    let cap_bytes = zeroize::Zeroizing::new(crate::pqc::random_bytes_vec(32)?);
+    let cap_token = hex::encode(cap_bytes.as_slice());
+
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| format!("Failed binding loopback proxy: {e}"))?;
@@ -65,19 +113,50 @@ pub async fn proxy_start_wss(
         .map_err(|e| format!("Failed reading proxy port: {e}"))?
         .port();
     let proxy_id = uuid::Uuid::new_v4().to_string();
-    let target_str = target.to_string();
+    let local_ws_url = format!("ws://127.0.0.1:{port}/{cap_token}");
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PROXY_CONNS));
 
     let task = tokio::spawn(async move {
         let connector = tokio_tungstenite::Connector::Rustls(Arc::new(tls_cfg));
         while let Ok((stream, _)) = listener.accept().await {
+            let Ok(permit) = sem.clone().try_acquire_owned() else {
+                drop(stream);
+                continue;
+            };
             let conn = connector.clone();
-            let tgt = target_str.clone();
+            let tgt_base = target.clone();
+            let expected_tok = cap_token.clone();
             tokio::spawn(async move {
-                let Ok(client_ws) = tokio_tungstenite::accept_async(stream).await else {
+                let _permit = permit;
+                let mut upstream_url: Option<Url> = None;
+                let callback = |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+                    let path_and_query = req
+                        .uri()
+                        .path_and_query()
+                        .map(|pq| pq.as_str())
+                        .unwrap_or(req.uri().path());
+                    match parse_and_rewrite_proxy_uri(path_and_query, &expected_tok, &tgt_base) {
+                        Ok(rewritten) => {
+                            upstream_url = Some(rewritten);
+                            Ok(resp)
+                        }
+                        Err(_) => {
+                            let err = tokio_tungstenite::tungstenite::http::Response::builder()
+                                .status(StatusCode::FORBIDDEN)
+                                .body(Some("Forbidden".to_string()))
+                                .unwrap_or_else(|_| ErrorResponse::new(Some("Forbidden".into())));
+                            Err(err)
+                        }
+                    }
+                };
+                let Ok(client_ws) = tokio_tungstenite::accept_hdr_async(stream, callback).await else {
+                    return;
+                };
+                let Some(upstream_target) = upstream_url else {
                     return;
                 };
                 let Ok((upstream_ws, _)) = tokio_tungstenite::connect_async_tls_with_config(
-                    tgt,
+                    upstream_target.to_string(),
                     None,
                     false,
                     Some(conn),
@@ -113,15 +192,17 @@ pub async fn proxy_start_wss(
     proxy_state.handles.lock().await.insert(proxy_id.clone(), task);
     Ok(ProxyStartResult {
         proxy_id,
-        local_ws_url: format!("ws://127.0.0.1:{port}"),
+        local_ws_url,
     })
 }
 
 #[tauri::command]
 pub async fn proxy_stop_wss(
+    window: tauri::WebviewWindow,
     proxy_state: State<'_, ProxyState>,
     proxy_id: String,
 ) -> Result<(), String> {
+    crate::require_main_window(&window)?;
     if let Some(handle) = proxy_state.handles.lock().await.remove(&proxy_id) {
         handle.abort();
     }
@@ -138,5 +219,31 @@ mod tests {
         assert!(validate_target_wss("ws://127.0.0.1:7880").is_ok());
         assert!(validate_target_wss("https://lk.local").is_err());
         assert!(validate_target_wss("file:///etc/passwd").is_err());
+        assert!(validate_target_wss("ws://169.254.169.254/latest").is_err());
+    }
+
+    #[test]
+    fn proxy_uri_enforces_token_and_preserves_path_and_query() {
+        let tok = "a1b2c3d4";
+        let base = Url::parse("wss://lk.local:7880").unwrap();
+        let rewritten =
+            parse_and_rewrite_proxy_uri(&format!("/{tok}/rtc?access_token=abc&protocol=15"), tok, &base)
+                .unwrap();
+        assert_eq!(
+            rewritten.as_str(),
+            "wss://lk.local:7880/rtc?access_token=abc&protocol=15"
+        );
+
+        let base_with_path = Url::parse("wss://lk.local/livekit").unwrap();
+        let rewritten2 =
+            parse_and_rewrite_proxy_uri(&format!("/{tok}/rtc?x=1"), tok, &base_with_path).unwrap();
+        assert_eq!(rewritten2.as_str(), "wss://lk.local/livekit/rtc?x=1");
+
+        let bare = parse_and_rewrite_proxy_uri(&format!("/{tok}?ping=1"), tok, &base).unwrap();
+        assert_eq!(bare.as_str(), "wss://lk.local:7880/?ping=1");
+
+        assert!(parse_and_rewrite_proxy_uri("/wrong/rtc?x=1", tok, &base).is_err());
+        assert!(parse_and_rewrite_proxy_uri("/rtc?x=1", tok, &base).is_err());
+        assert!(parse_and_rewrite_proxy_uri(&format!("/{tok}extra/rtc"), tok, &base).is_err());
     }
 }

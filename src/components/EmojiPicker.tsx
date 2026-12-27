@@ -1,5 +1,6 @@
-import { useState } from "preact/hooks";
+import { useEffect, useState } from "preact/hooks";
 import { UNICODE_EMOJIS } from "../services/emojiCache";
+import { useEscapeKey } from "../utils/modal";
 
 interface Props {
   customEmojis: Map<string, string>;
@@ -9,6 +10,14 @@ interface Props {
 
 export function EmojiPicker({ customEmojis, onSelect, onClose }: Props) {
   const [query, setQuery] = useState("");
+  useEscapeKey(onClose);
+
+  useEffect(() => {
+    const onDown = () => onClose();
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [onClose]);
+
   const q = query.trim().toLowerCase();
 
   const filteredUnicode = q
@@ -17,17 +26,17 @@ export function EmojiPicker({ customEmojis, onSelect, onClose }: Props) {
   const filteredCustom = [...customEmojis.entries()].filter(([sc]) => !q || sc.includes(q));
 
   return (
-    <div class="emoji-popover" onMouseDown={(e) => e.stopPropagation()}>
+    <div class="emoji-popover" role="dialog" aria-label="Emoji picker" onMouseDown={(e) => e.stopPropagation()}>
       <div class="row-between">
         <input
           type="text"
-          style={{ flex: 1, padding: "4px 8px", borderRadius: "6px", border: "1px solid var(--border-subtle)", background: "var(--bg-input)" }}
+          class="search-input"
           placeholder="Search emojis…"
           value={query}
           onInput={(e) => setQuery((e.target as HTMLInputElement).value)}
           autoFocus
         />
-        <button class="icon-btn" type="button" onClick={onClose}>×</button>
+        <button class="icon-btn" type="button" onClick={onClose} aria-label="Close emoji picker">×</button>
       </div>
       <div class="emoji-grid">
         {filteredUnicode.map((item) => (

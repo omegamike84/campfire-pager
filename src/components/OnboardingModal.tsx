@@ -6,10 +6,12 @@ import {
   PortableMfaRequiredError,
   type ServerInfo,
 } from "@campfire/sdk/browser";
-import { setServerCaPem } from "../sdk/tauriAdapters";
+import { registerAllowedOrigin, setServerCaPem } from "../sdk/tauriAdapters";
 import { normalizeServerUrl } from "../sdk/storeClient";
 import { serializeKeypairPayload, type AccountManager } from "../services/accountManager";
 import type { PersistedAccountPayload } from "../types";
+import { sanitizeDownloadFilename } from "../utils/filename";
+import { useEscapeKey } from "../utils/modal";
 
 type AuthMode = "login" | "register" | "claim";
 
@@ -52,6 +54,7 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  useEscapeKey(onClose, canClose);
 
   const handleDiscover = async (e: Event) => {
     e.preventDefault();
@@ -59,6 +62,7 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
     setBusy(true);
     try {
       const norm = normalizeServerUrl(serverInput);
+      await registerAllowedOrigin(norm);
       await setServerCaPem(norm, caPem.trim() || null);
       const tmp = manager.createTemporaryClient(norm);
       const info = await tmp.getInfo(false);
@@ -163,7 +167,7 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
         device_id: client.deviceId,
         ...kp,
         ca_pem: caPem.trim() || null,
-        max_upload_bytes: 25 * 1024 * 1024,
+        max_upload_bytes: Number((serverInfo as any).max_upload_bytes ?? 25 * 1024 * 1024),
         cek_keyring: client.exportKeyring(),
         server_sig_fingerprint: serverInfo.server_sig_fingerprint_sha384,
       };
@@ -231,7 +235,7 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
         device_id: client.deviceId,
         ...kp,
         ca_pem: caPem.trim() || null,
-        max_upload_bytes: 25 * 1024 * 1024,
+        max_upload_bytes: Number((serverInfo as any).max_upload_bytes ?? 25 * 1024 * 1024),
         cek_keyring: client.exportKeyring(),
         server_sig_fingerprint: serverInfo.server_sig_fingerprint_sha384,
       };
@@ -246,10 +250,11 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
   };
 
   const downloadBackup = () => {
+    const accountLabel = username.trim().toLowerCase() || (mode === "claim" ? "(assigned by claim token)" : "account");
     const content = [
       `Campfire Recovery Backup — ${serverInfo?.community_name ?? normalizedUrl}`,
       `Server: ${normalizedUrl}`,
-      `Username: ${username.trim().toLowerCase()}`,
+      `Username: ${accountLabel}`,
       `Created: ${new Date().toISOString()}`,
       "",
       "24-Word BIP-39 Recovery Key (keep offline and private):",
@@ -260,7 +265,7 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `campfire-recovery-${username.trim().toLowerCase() || "account"}.txt`;
+    a.download = sanitizeDownloadFilename(`campfire-recovery-${username.trim().toLowerCase() || "account"}.txt`);
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -268,7 +273,15 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
   const mnemonicWords = mnemonic ? mnemonic.split(" ") : [];
 
   return (
-    <div class="modal-backdrop">
+    <div
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Add Campfire Server and Account"
+      onMouseDown={(e) => {
+        if (canClose && e.target === e.currentTarget) onClose();
+      }}
+    >
       <div class="panel-card modal-card modal-lg">
         <div class="modal-header">
           <div>

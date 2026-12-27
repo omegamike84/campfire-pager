@@ -426,6 +426,10 @@ export function createTauriCryptoProvider(): CampfireCryptoProvider {
   };
 }
 
+export async function registerAllowedOrigin(serverUrl: string): Promise<void> {
+  await invoke("net_register_origin", { serverUrl });
+}
+
 export async function setServerCaPem(serverUrl: string, caPem: string | null): Promise<void> {
   await invoke("net_set_server_ca_pem", { serverUrl, caPem });
 }

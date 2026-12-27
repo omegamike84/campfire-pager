@@ -16,7 +16,7 @@
         "title": "Campfire Pager",
         "width": 980,
         "height": 680,
-        "minWidth": 360,
+        "minWidth": 280,
         "minHeight": 480,
         "resizable": true
       }

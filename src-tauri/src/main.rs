@@ -11,6 +11,7 @@ use net::NetState;
 use proxy::ProxyState;
 use std::sync::atomic::Ordering;
 use store::StoreState;
+use tauri::webview::{PermissionKind, PermissionResponse};
 use tauri::{Manager, WindowEvent};
 use tray::TrayState;
 
@@ -33,10 +34,17 @@ fn get_process_rss_kb() -> u64 {
     0
 }
 
+pub(crate) fn require_main_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("Command restricted to main window".into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn report_smoke_check(app: tauri::AppHandle, json_report: String) {
-    println!("CAMPFIRE_PAGER_SMOKE_REPORT={json_report}");
     if std::env::var("CAMPFIRE_PAGER_SMOKE_CHECK").as_deref() == Ok("1") {
+        println!("CAMPFIRE_PAGER_SMOKE_REPORT={json_report}");
         app.exit(0);
     }
 }
@@ -47,11 +55,24 @@ fn main() {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     tauri::Builder::default()
+        .on_permission_request(|webview, kind| {
+            if webview.label() == "main" {
+                match kind {
+                    PermissionKind::Microphone | PermissionKind::Camera => {
+                        PermissionResponse::Allow
+                    }
+                    _ => PermissionResponse::Deny,
+                }
+            } else {
+                PermissionResponse::Deny
+            }
+        })
         .plugin(tauri_plugin_notification::init())
         .manage(NetState::default())
         .manage(ProxyState::default())
         .manage(StoreState::default())
         .manage(TrayState::default())
+        .manage(windows::WindowLayoutState::default())
         .setup(|app| {
             let store_state = app.state::<StoreState>();
             if let Err(err) = store::init_store_for_app(app.handle(), &store_state) {
@@ -122,6 +143,7 @@ fn main() {
             pqc::pqc_encode_p2p_chunk,
             pqc::pqc_decode_p2p_chunk,
             // PQ-TLS HTTP & WS Bridge
+            net::net_register_origin,
             net::net_set_server_ca_pem,
             net::net_http_request,
             net::net_ws_connect,
@@ -156,8 +178,9 @@ fn main() {
             tray::tray_show_main,
             tray::tray_hide_main,
             tray::is_screen_locked,
-            // Pop-Out Windows
+            // Pop-Out Windows & Main Layout
             windows::open_popout_window,
+            windows::set_main_window_layout_mode,
             // LAN LiveKit WSS Loopback Proxy
             proxy::proxy_start_wss,
             proxy::proxy_stop_wss,

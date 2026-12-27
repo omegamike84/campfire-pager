@@ -1,4 +1,5 @@
 import { b64Decode, b64Encode, randomUuid } from "@campfire/sdk/browser";
+import { sanitizeDownloadFilename } from "../utils/filename";
 import type { AccountRuntimeState } from "./accountManager";
 import type { AttachmentMeta } from "../types";
 
@@ -158,7 +159,7 @@ export class AttachmentCache {
     const url = URL.createObjectURL(new Blob([copy], { type: "application/octet-stream" }));
     const a = document.createElement("a");
     a.href = url;
-    a.download = meta.filename.replace(/[\\/:*?"<>|]/g, "_");
+    a.download = sanitizeDownloadFilename(meta.filename);
     a.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 5000);
   }
@@ -184,19 +185,17 @@ export class AttachmentCache {
       });
       const mime = isAllowedImageMagic(plain);
       if (!mime) return null;
-      const copy = new Uint8Array(plain.byteLength);
-      copy.set(plain);
-      const url = URL.createObjectURL(new Blob([copy], { type: mime }));
-      while (this.previewBytes + copy.byteLength > MAX_PREVIEW_CACHE_BYTES && this.previews.size > 0) {
+      // Encode small <=320px previews as data URLs so they can safely sync to pop-out windows.
+      const url = `data:${mime};base64,${b64Encode(plain)}`;
+      while (this.previewBytes + url.length > MAX_PREVIEW_CACHE_BYTES && this.previews.size > 0) {
         const oldest = this.previews.keys().next().value;
         if (!oldest) break;
         const entry = this.previews.get(oldest)!;
-        URL.revokeObjectURL(entry.url);
         this.previewBytes -= entry.bytes;
         this.previews.delete(oldest);
       }
-      this.previews.set(meta.attachment_id, { url, bytes: copy.byteLength });
-      this.previewBytes += copy.byteLength;
+      this.previews.set(meta.attachment_id, { url, bytes: url.length });
+      this.previewBytes += url.length;
       return url;
     } catch {
       return null;
@@ -204,7 +203,6 @@ export class AttachmentCache {
   }
 
   dispose(): void {
-    for (const p of this.previews.values()) URL.revokeObjectURL(p.url);
     this.previews.clear();
     this.blobs.clear();
     this.previewBytes = 0;

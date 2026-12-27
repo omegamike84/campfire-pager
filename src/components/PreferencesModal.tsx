@@ -3,6 +3,7 @@ import type { PresenceStatus } from "@campfire/sdk/browser";
 import { storeSwitchToOsKeyring, storeSwitchToPassphrase } from "../sdk/storeClient";
 import type { AccountRuntimeState } from "../services/accountManager";
 import type { KeystoreStatus, PagerPreferences } from "../types";
+import { useEscapeKey } from "../utils/modal";
 
 type PrefTab = "appearance" | "tray" | "notifications" | "sounds" | "media" | "security";
 
@@ -24,27 +25,116 @@ export function PreferencesModal(props: Props) {
   const [audioInputs, setAudioInputs] = useState<string[]>(["Default"]);
   const [audioOutputs, setAudioOutputs] = useState<string[]>(["Default"]);
   const [videoInputs, setVideoInputs] = useState<string[]>(["Default"]);
+  const [detectingDevices, setDetectingDevices] = useState(false);
+  const [mediaMsg, setMediaMsg] = useState<string | null>(null);
+  const [mediaErr, setMediaErr] = useState<string | null>(null);
   const [newPass, setNewPass] = useState("");
   const [secMsg, setSecMsg] = useState<string | null>(null);
   const [secErr, setSecErr] = useState<string | null>(null);
+  useEscapeKey(props.onClose);
+
+  const refreshDevices = async () => {
+    if (!navigator.mediaDevices?.enumerateDevices) {
+      return { mics: 0, speakers: 0, cams: 0 };
+    }
+    const list = await navigator.mediaDevices.enumerateDevices().catch(() => []);
+    const ins = new Set(["Default"]);
+    const outs = new Set(["Default"]);
+    const cams = new Set(["Default"]);
+    const detectedMics = new Set<string>();
+    const detectedSpeakers = new Set<string>();
+    const detectedCams = new Set<string>();
+    for (const d of list) {
+      if (!d.label) continue;
+      if (d.kind === "audioinput") {
+        ins.add(d.label);
+        detectedMics.add(d.label);
+      } else if (d.kind === "audiooutput") {
+        outs.add(d.label);
+        detectedSpeakers.add(d.label);
+      } else if (d.kind === "videoinput") {
+        cams.add(d.label);
+        detectedCams.add(d.label);
+      }
+    }
+    // Preserve currently saved selections even if temporarily disconnected.
+    if (props.prefs.input_device && props.prefs.input_device !== "Default") {
+      ins.add(props.prefs.input_device);
+    }
+    if (props.prefs.output_device && props.prefs.output_device !== "Default") {
+      outs.add(props.prefs.output_device);
+    }
+    if (props.prefs.video_device && props.prefs.video_device !== "Default") {
+      cams.add(props.prefs.video_device);
+    }
+    setAudioInputs([...ins]);
+    setAudioOutputs([...outs]);
+    setVideoInputs([...cams]);
+    return {
+      mics: detectedMics.size,
+      speakers: detectedSpeakers.size,
+      cams: detectedCams.size,
+    };
+  };
 
   useEffect(() => {
     if (!navigator.mediaDevices?.enumerateDevices) return;
-    void navigator.mediaDevices.enumerateDevices().then((list) => {
-      const ins = new Set(["Default"]);
-      const outs = new Set(["Default"]);
-      const cams = new Set(["Default"]);
-      for (const d of list) {
-        if (!d.label) continue;
-        if (d.kind === "audioinput") ins.add(d.label);
-        if (d.kind === "audiooutput") outs.add(d.label);
-        if (d.kind === "videoinput") cams.add(d.label);
-      }
-      setAudioInputs([...ins]);
-      setAudioOutputs([...outs]);
-      setVideoInputs([...cams]);
-    }).catch(() => {});
+    void refreshDevices();
+    const onChange = () => {
+      void refreshDevices();
+    };
+    navigator.mediaDevices.addEventListener?.("devicechange", onChange);
+    return () => {
+      navigator.mediaDevices.removeEventListener?.("devicechange", onChange);
+    };
   }, []);
+
+  const detectDevices = async () => {
+    setMediaMsg(null);
+    setMediaErr(null);
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setMediaErr("Media device access is unavailable in this WebView.");
+      return;
+    }
+    setDetectingDevices(true);
+    try {
+      let anyGranted = false;
+      let lastErr: unknown = null;
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+        for (const track of stream.getTracks()) track.stop();
+        anyGranted = true;
+      } catch {
+        // Probe audio and video separately so a missing camera does not block mic detection.
+        try {
+          const audioStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          for (const track of audioStream.getTracks()) track.stop();
+          anyGranted = true;
+        } catch (err) {
+          lastErr = err;
+        }
+        try {
+          const videoStream = await navigator.mediaDevices.getUserMedia({ video: true });
+          for (const track of videoStream.getTracks()) track.stop();
+          anyGranted = true;
+        } catch (err) {
+          if (!anyGranted) lastErr = err;
+        }
+      }
+      const counts = await refreshDevices();
+      if (!anyGranted && counts.mics === 0 && counts.cams === 0 && counts.speakers === 0) {
+        setMediaErr(`Could not access media devices: ${String(lastErr ?? "permission denied")}`);
+        return;
+      }
+      let summary = `Found ${counts.mics} microphone(s), ${counts.speakers} speaker(s), ${counts.cams} camera(s).`;
+      if (counts.speakers === 0) {
+        summary += " On Linux/WebKitGTK, speaker output follows your system default sink (PipeWire/PulseAudio).";
+      }
+      setMediaMsg(summary);
+    } finally {
+      setDetectingDevices(false);
+    }
+  };
 
   const switchToPass = async () => {
     setSecErr(null);
@@ -74,11 +164,19 @@ export function PreferencesModal(props: Props) {
   };
 
   return (
-    <div class="modal-backdrop">
+    <div
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Preferences"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) props.onClose();
+      }}
+    >
       <div class="panel-card modal-card modal-lg">
         <div class="modal-header">
           <h2 class="panel-title">Preferences</h2>
-          <button class="icon-btn" onClick={props.onClose}>×</button>
+          <button class="icon-btn" onClick={props.onClose} aria-label="Close">×</button>
         </div>
 
         <div class="prefs-grid">
@@ -112,11 +210,32 @@ export function PreferencesModal(props: Props) {
                   </select>
                 </label>
                 <label class="field">
-                  <span>UI Scale ({Math.round(props.prefs.ui_scale * 100)}%)</span>
+                  <span>Window Layout</span>
+                  <select
+                    value={props.prefs.layout_mode}
+                    onChange={(e) => props.onUpdatePrefs({ layout_mode: (e.target as HTMLSelectElement).value as PagerPreferences["layout_mode"] })}
+                  >
+                    <option value="full">Full Mode (Buddy list + chat panel)</option>
+                    <option value="compact">Compact Pager Mode (Buddy list only, chats pop out)</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <div class="row-between">
+                    <span>UI Scale ({Math.round(props.prefs.ui_scale * 100)}%)</span>
+                    {Math.round(props.prefs.ui_scale * 100) !== 115 && (
+                      <button
+                        type="button"
+                        class="link-btn"
+                        onClick={() => props.onUpdatePrefs({ ui_scale: 1.15 })}
+                      >
+                        Reset (115%)
+                      </button>
+                    )}
+                  </div>
                   <input
                     type="range"
                     min="0.9"
-                    max="1.5"
+                    max="1.75"
                     step="0.05"
                     value={props.prefs.ui_scale}
                     onInput={(e) => props.onUpdatePrefs({ ui_scale: Number((e.target as HTMLInputElement).value) })}
@@ -146,12 +265,16 @@ export function PreferencesModal(props: Props) {
                 <label class="field">
                   <span>Double-click opens chat as</span>
                   <select
-                    value={props.prefs.double_click_action}
+                    value={props.prefs.layout_mode === "compact" ? "pop_out" : props.prefs.double_click_action}
+                    disabled={props.prefs.layout_mode === "compact"}
                     onChange={(e) => props.onUpdatePrefs({ double_click_action: (e.target as HTMLSelectElement).value as PagerPreferences["double_click_action"] })}
                   >
                     <option value="open_tab">Tab inside main window</option>
                     <option value="pop_out">Independent pop-out window</option>
                   </select>
+                  {props.prefs.layout_mode === "compact" && (
+                    <span class="small muted">Compact Pager Mode always opens chats in pop-out windows.</span>
+                  )}
                 </label>
               </>
             )}
@@ -220,6 +343,21 @@ export function PreferencesModal(props: Props) {
 
             {tab === "media" && (
               <>
+                <div class="row-between">
+                  <span class="small muted">
+                    Grant one-time access to reveal microphone and camera names.
+                  </span>
+                  <button
+                    type="button"
+                    class="btn"
+                    disabled={detectingDevices}
+                    onClick={() => void detectDevices()}
+                  >
+                    {detectingDevices ? "Detecting…" : "Detect Devices"}
+                  </button>
+                </div>
+                {mediaMsg && <div class="small text-success">{mediaMsg}</div>}
+                {mediaErr && <div class="alert alert-danger">{mediaErr}</div>}
                 <label class="field">
                   <span>Input Device (Microphone)</span>
                   <select value={props.prefs.input_device} onChange={(e) => props.onUpdatePrefs({ input_device: (e.target as HTMLSelectElement).value })}>
@@ -249,7 +387,7 @@ export function PreferencesModal(props: Props) {
                     Current: <code>{props.keystoreStatus.mode}</code> · OS Keyring:{" "}
                     {props.keystoreStatus.keyring_available ? "Available" : "Unavailable"}
                   </div>
-                  {secMsg && <div class="small" style={{ color: "var(--success)" }}>{secMsg}</div>}
+                  {secMsg && <div class="small text-success">{secMsg}</div>}
                   {secErr && <div class="alert alert-danger">{secErr}</div>}
                   {props.keystoreStatus.mode === "os_keyring" ? (
                     <div class="inline-add">
@@ -257,11 +395,34 @@ export function PreferencesModal(props: Props) {
                       <button class="btn" type="button" onClick={() => void switchToPass()}>Switch to Passphrase</button>
                     </div>
                   ) : (
-                    <div class="row-start">
-                      <button class="btn" type="button" onClick={props.onLockNow}>Lock Keystore Now</button>
-                      {props.keystoreStatus.keyring_available && (
-                        <button class="btn" type="button" onClick={() => void switchToKeyring()}>Switch to OS Keyring</button>
-                      )}
+                    <div class="stack">
+                      <div class="inline-add">
+                        <input type="password" value={newPass} onInput={(e) => setNewPass((e.target as HTMLInputElement).value)} placeholder="New master passphrase (8+ chars)" />
+                        <button
+                          class="btn"
+                          type="button"
+                          onClick={async () => {
+                            setSecErr(null);
+                            setSecMsg(null);
+                            try {
+                              const st = await storeSwitchToPassphrase(newPass);
+                              setNewPass("");
+                              props.onKeystoreChange(st);
+                              setSecMsg("Master passphrase updated.");
+                            } catch (err) {
+                              setSecErr(String(err));
+                            }
+                          }}
+                        >
+                          Change Passphrase
+                        </button>
+                      </div>
+                      <div class="row-start">
+                        <button class="btn" type="button" onClick={props.onLockNow}>Lock Keystore Now</button>
+                        {props.keystoreStatus.keyring_available && (
+                          <button class="btn" type="button" onClick={() => void switchToKeyring()}>Switch to OS Keyring</button>
+                        )}
+                      </div>
                     </div>
                   )}
                 </div>

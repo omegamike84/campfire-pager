@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { ActiveCallState, CallParticipantTile } from "../services/callManager";
+import { IconLock, IconPopOut, IconVolumeOff } from "./Icons";
 
 interface Props {
   call: ActiveCallState;
+  preferredDevices?: { input: string; output: string; video: string };
   onToggleMic: () => void;
   onToggleCam: () => void;
   onEndCall: () => void;
@@ -38,19 +40,36 @@ function Tile({ tile }: { tile: CallParticipantTile }) {
         <div class="avatar-initials">{tile.name.slice(0, 2).toUpperCase()}</div>
       )}
       {!tile.isLocal && tile.audioTrack && <audio ref={audioRef} autoPlay />}
-      <span class="call-tile-label">
-        {tile.name} {tile.muted ? "🔇" : ""}
+      <span class="call-tile-label inline-icon-label">
+        <span>{tile.name}</span>
+        {tile.muted && <IconVolumeOff size={12} />}
       </span>
     </div>
   );
 }
 
-export function CallOverlay({ call, onToggleMic, onToggleCam, onEndCall, onSwitchDevice, onPopOut }: Props) {
+export function CallOverlay({ call, preferredDevices, onToggleMic, onToggleCam, onEndCall, onSwitchDevice, onPopOut }: Props) {
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
+  const [selectedMic, setSelectedMic] = useState("");
+  const [selectedSpeaker, setSelectedSpeaker] = useState("");
+  const [selectedCam, setSelectedCam] = useState("");
 
   useEffect(() => {
     if (!navigator.mediaDevices?.enumerateDevices) return;
-    void navigator.mediaDevices.enumerateDevices().then(setDevices).catch(() => {});
+    void navigator.mediaDevices.enumerateDevices().then((list) => {
+      setDevices(list);
+      const pick = (kind: MediaDeviceKind, prefLabel?: string) => {
+        const subset = list.filter((d) => d.kind === kind);
+        if (prefLabel && prefLabel !== "Default") {
+          const matched = subset.find((d) => d.label === prefLabel);
+          if (matched) return matched.deviceId;
+        }
+        return subset[0]?.deviceId ?? "";
+      };
+      setSelectedMic(pick("audioinput", preferredDevices?.input));
+      setSelectedSpeaker(pick("audiooutput", preferredDevices?.output));
+      setSelectedCam(pick("videoinput", preferredDevices?.video));
+    }).catch(() => {});
   }, [call.callId]);
 
   const mics = devices.filter((d) => d.kind === "audioinput");
@@ -58,6 +77,9 @@ export function CallOverlay({ call, onToggleMic, onToggleCam, onEndCall, onSwitc
   const cams = devices.filter((d) => d.kind === "videoinput");
 
   const handleSelect = (kind: "audioinput" | "audiooutput" | "videoinput", deviceId: string) => {
+    if (kind === "audioinput") setSelectedMic(deviceId);
+    if (kind === "audiooutput") setSelectedSpeaker(deviceId);
+    if (kind === "videoinput") setSelectedCam(deviceId);
     const dev = devices.find((d) => d.kind === kind && d.deviceId === deviceId);
     onSwitchDevice?.(kind, deviceId, dev?.label || "Default");
   };
@@ -67,12 +89,15 @@ export function CallOverlay({ call, onToggleMic, onToggleCam, onEndCall, onSwitc
       <div class="row-between">
         <div class="row-start">
           <strong>Call: {call.title}</strong>
-          <span class="e2ee-pill">🔒 PQ/SFrame E2EE</span>
+          <span class="e2ee-pill inline-icon-label">
+            <IconLock size={12} />
+            <span>PQ/SFrame E2EE</span>
+          </span>
         </div>
         <div class="row-start">
           {onPopOut && (
-            <button class="icon-btn" title="Pop Out Chat / Call" onClick={onPopOut}>
-              ⧉
+            <button class="icon-btn" title="Pop Out Chat / Call" aria-label="Pop Out Chat or Call" onClick={onPopOut}>
+              <IconPopOut />
             </button>
           )}
           <button class={call.micMuted ? "btn btn-danger" : "btn"} onClick={onToggleMic}>
@@ -92,6 +117,7 @@ export function CallOverlay({ call, onToggleMic, onToggleCam, onEndCall, onSwitc
             <select
               class="presence-select"
               aria-label="Microphone"
+              value={selectedMic}
               onChange={(e) => handleSelect("audioinput", (e.target as HTMLSelectElement).value)}
             >
               {mics.map((d, i) => (
@@ -105,6 +131,7 @@ export function CallOverlay({ call, onToggleMic, onToggleCam, onEndCall, onSwitc
             <select
               class="presence-select"
               aria-label="Speaker"
+              value={selectedSpeaker}
               onChange={(e) => handleSelect("audiooutput", (e.target as HTMLSelectElement).value)}
             >
               {speakers.map((d, i) => (
@@ -118,6 +145,7 @@ export function CallOverlay({ call, onToggleMic, onToggleCam, onEndCall, onSwitc
             <select
               class="presence-select"
               aria-label="Camera"
+              value={selectedCam}
               onChange={(e) => handleSelect("videoinput", (e.target as HTMLSelectElement).value)}
             >
               {cams.map((d, i) => (

@@ -1,6 +1,7 @@
 import { useState } from "preact/hooks";
 import type { AccountRuntimeState } from "../services/accountManager";
 import type { MetaContact } from "../types";
+import { useEscapeKey } from "../utils/modal";
 
 interface SeedFriend {
   accountKey: string;
@@ -19,6 +20,7 @@ interface Props {
 export function MetaContactModal({ seed, accounts, onSave, onClose }: Props) {
   const [name, setName] = useState(seed.displayName);
   const [selected, setSelected] = useState<string[]>([`${seed.accountKey}::${seed.peerUserId}`]);
+  useEscapeKey(onClose);
 
   const candidates: SeedFriend[] = [];
   for (const acc of accounts) {
@@ -52,11 +54,19 @@ export function MetaContactModal({ seed, accounts, onSave, onClose }: Props) {
   };
 
   return (
-    <div class="modal-backdrop">
+    <div
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Merge into Local Meta-Contact"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
       <form class="panel-card modal-card" onSubmit={handleSubmit}>
         <div class="modal-header">
           <h2 class="panel-title">Merge into Local Meta-Contact</h2>
-          <button class="icon-btn" type="button" onClick={onClose}>×</button>
+          <button class="icon-btn" type="button" onClick={onClose} aria-label="Close">×</button>
         </div>
         <p class="small muted">
           Groups duplicate friends across servers locally in your encrypted keystore. No server metadata is shared.
@@ -65,7 +75,7 @@ export function MetaContactModal({ seed, accounts, onSave, onClose }: Props) {
           <span>Display Name</span>
           <input type="text" value={name} onInput={(e) => setName((e.target as HTMLInputElement).value)} required />
         </label>
-        <div class="stack" style={{ maxHeight: "220px", overflowY: "auto" }}>
+        <div class="stack scroll-list">
           {candidates.map((c) => {
             const k = `${c.accountKey}::${c.peerUserId}`;
             return (

@@ -1,9 +1,14 @@
 //! System tray integration with graceful Linux fallback (`R-TRAY-LINUX`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State};
+
+const SCREEN_LOCK_CACHE_TTL: Duration = Duration::from_secs(2);
+static SCREEN_LOCK_CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
 
 pub struct TrayState {
     pub available: AtomicBool,
@@ -96,16 +101,24 @@ pub fn tray_is_available(state: State<'_, TrayState>) -> bool {
 
 #[tauri::command]
 pub fn tray_set_behavior(
+    window: tauri::WebviewWindow,
     state: State<'_, TrayState>,
     minimize_to_tray: bool,
     close_to_tray: bool,
-) {
+) -> Result<(), String> {
+    crate::require_main_window(&window)?;
     state.minimize_to_tray.store(minimize_to_tray, Ordering::Relaxed);
     state.close_to_tray.store(close_to_tray, Ordering::Relaxed);
+    Ok(())
 }
 
 #[tauri::command]
-pub fn tray_set_unread_badge(app: AppHandle, count: u32) {
+pub fn tray_set_unread_badge(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    count: u32,
+) -> Result<(), String> {
+    crate::require_main_window(&window)?;
     if let Some(tray) = app.tray_by_id("campfire-pager-tray") {
         let tip = if count > 0 {
             format!("Campfire Pager ({count} unread)")
@@ -114,26 +127,33 @@ pub fn tray_set_unread_badge(app: AppHandle, count: u32) {
         };
         let _ = tray.set_tooltip(Some(&tip));
     }
+    Ok(())
 }
 
 #[tauri::command]
-pub fn tray_show_main(app: AppHandle) {
+pub fn tray_show_main(window: tauri::WebviewWindow, app: AppHandle) -> Result<(), String> {
+    crate::require_main_window(&window)?;
     show_main_window(&app);
+    Ok(())
 }
 
 #[tauri::command]
-pub fn tray_hide_main(app: AppHandle, state: State<'_, TrayState>) -> bool {
+pub fn tray_hide_main(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    state: State<'_, TrayState>,
+) -> Result<bool, String> {
+    crate::require_main_window(&window)?;
     if state.available.load(Ordering::Relaxed) {
         if let Some(win) = app.get_webview_window("main") {
             let _ = win.hide();
-            return true;
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
-#[tauri::command]
-pub fn is_screen_locked() -> bool {
+fn probe_screen_locked_uncached() -> bool {
     #[cfg(target_os = "linux")]
     {
         if let Ok(session_id) = std::env::var("XDG_SESSION_ID") {
@@ -151,4 +171,22 @@ pub fn is_screen_locked() -> bool {
         }
     }
     false
+}
+
+#[tauri::command]
+pub async fn is_screen_locked() -> bool {
+    if let Ok(guard) = SCREEN_LOCK_CACHE.lock() {
+        if let Some((at, val)) = *guard {
+            if at.elapsed() < SCREEN_LOCK_CACHE_TTL {
+                return val;
+            }
+        }
+    }
+    let locked = tokio::task::spawn_blocking(probe_screen_locked_uncached)
+        .await
+        .unwrap_or(false);
+    if let Ok(mut guard) = SCREEN_LOCK_CACHE.lock() {
+        *guard = Some((Instant::now(), locked));
+    }
+    locked
 }

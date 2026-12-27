@@ -2,6 +2,14 @@ node_modules/
 dist/
 src-tauri/target/
 src-tauri/gen/
+packaging/arch/pkg/
+packaging/arch/src/
+*.pkg.tar.*
+*.AppImage
+*.deb
+*.rpm
+*.msi
+*.dmg
 *.log
 .env
 .env.*

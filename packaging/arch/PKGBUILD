@@ -8,6 +8,10 @@ url="https://github.com/campfire/campfire-pager"
 license=('Apache-2.0')
 depends=('webkit2gtk-4.1' 'libayatana-appindicator' 'librsvg' 'libsecret' 'openssl' 'gtk3')
 makedepends=('cargo' 'nodejs' 'npm' 'pkgconf')
+# Disable makepkg's GCC -flto=auto injection: cc-compiled C archives (ring,
+# libsqlite3-sys) with GCC GIMPLE IR cannot be linked by Rust's lld linker.
+# Cargo's own [profile.release] lto = "thin" handles LLVM LTO for Rust code.
+options=('!lto')
 source=()
 sha256sums=()
 

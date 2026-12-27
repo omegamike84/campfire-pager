@@ -1,9 +1,94 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { PresenceStatus } from "@campfire/sdk/browser";
 import { userInitials, type AvatarCache } from "../services/avatarCache";
 import type { AccountRuntimeState } from "../services/accountManager";
 import type { ConversationRef, DisplayPresence, MetaContact, PagerPreferences } from "../types";
 import type { ContextMenuItem } from "./ContextMenu";
+import {
+  IconCheck,
+  IconChevronDown,
+  IconChevronRight,
+  IconClose,
+  IconCompactLayout,
+  IconFullLayout,
+  IconPlus,
+  IconSettings,
+  IconVolumeOff,
+} from "./Icons";
+
+const PRESENCE_OPTIONS: Array<{ value: PresenceStatus; label: string; shortLabel: string }> = [
+  { value: "online", label: "Online", shortLabel: "Online" },
+  { value: "idle", label: "Idle", shortLabel: "Idle" },
+  { value: "dnd", label: "Do Not Disturb", shortLabel: "DND" },
+];
+
+function PresencePicker({
+  value,
+  onChange,
+}: {
+  value: PresenceStatus;
+  onChange: (next: PresenceStatus) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const current = PRESENCE_OPTIONS.find((o) => o.value === value) ?? PRESENCE_OPTIONS[0];
+
+  useEffect(() => {
+    if (!open) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("mousedown", onMouseDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onMouseDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
+
+  return (
+    <div class="presence-picker" ref={rootRef}>
+      <button
+        type="button"
+        class={`presence-trigger status-${current.value}`}
+        aria-label="Global Presence"
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <span class={`presence-dot dot-${current.value}`} />
+        <span>{current.shortLabel}</span>
+        <IconChevronDown size={13} class="presence-caret" />
+      </button>
+      {open && (
+        <div class="presence-menu" role="listbox" aria-label="Set global status">
+          {PRESENCE_OPTIONS.map((opt) => (
+            <button
+              key={opt.value}
+              type="button"
+              role="option"
+              aria-selected={opt.value === current.value}
+              class={opt.value === current.value ? "presence-option active" : "presence-option"}
+              onClick={() => {
+                onChange(opt.value);
+                setOpen(false);
+              }}
+            >
+              <span class={`presence-dot dot-${opt.value}`} />
+              <span class="presence-option-label">{opt.label}</span>
+              {opt.value === current.value && <IconCheck size={14} class="presence-option-check" />}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
 
 interface ConsolidatedFriend {
   id: string;
@@ -44,6 +129,7 @@ interface Props {
   onBlockUser: (accountKey: string, peerUserId: string) => Promise<void>;
   onToggleMute: (accountKey: string, channelId: string, muted: boolean) => Promise<void>;
   onMarkRead: (accountKey: string, channelId: string) => Promise<void>;
+  onDmCreated: (accountKey: string, channelId: string) => Promise<void>;
   onLeaveGroupDm: (accountKey: string, dmId: string) => Promise<void>;
 }
 
@@ -80,13 +166,13 @@ function AvatarBadge({
   useEffect(() => {
     if (!acc || !userId) return;
     let alive = true;
-    const cached = avatarCache.getCached(acc.accountKey, userId);
-    if (cached) {
-      setUrl(cached);
+    const cached = avatarCache.hasFreshEntry(acc.accountKey, userId);
+    if (cached.hit) {
+      setUrl(cached.url);
       return;
     }
     void avatarCache.fetchAvatar(acc.accountKey, acc.client, userId).then((next) => {
-      if (alive && next) setUrl(next);
+      if (alive) setUrl(next);
     });
     return () => {
       alive = false;
@@ -108,94 +194,100 @@ function AvatarBadge({
 export function Sidebar(props: Props) {
   const [tab, setTab] = useState<"buddies" | "channels">("buddies");
   const [serverFilter, setServerFilter] = useState<string | null>(null);
+  const [selectedRowId, setSelectedRowId] = useState<string | null>(null);
   const [friendHandle, setFriendHandle] = useState("");
   const [addAccountKey, setAddAccountKey] = useState("");
   const [addErr, setAddErr] = useState<string | null>(null);
 
-  const visibleAccounts = serverFilter
-    ? props.accounts.filter((a) => a.accountKey === serverFilter)
-    : props.accounts;
-
-  // Build consolidated friend list + meta-contact grouping
-  const rawFriends: ConsolidatedFriend[] = [];
-  const pendingIncoming: Array<{ accountKey: string; peerUserId: string; handle: string; serverName: string }> = [];
-  const pendingOutgoing: Array<{ accountKey: string; peerUserId: string; handle: string; serverName: string }> = [];
-
-  for (const acc of visibleAccounts) {
-    for (const f of acc.friends) {
-      if (f.status === "pending_incoming" && f.peer_user_id) {
-        pendingIncoming.push({
-          accountKey: acc.accountKey,
-          peerUserId: f.peer_user_id,
-          handle: f.peer_handle,
-          serverName: acc.payload.server_name,
-        });
-        continue;
-      }
-      if (f.status === "pending_outgoing" && f.peer_user_id) {
-        pendingOutgoing.push({
-          accountKey: acc.accountKey,
-          peerUserId: f.peer_user_id,
-          handle: f.peer_handle,
-          serverName: acc.payload.server_name,
-        });
-        continue;
-      }
-      if (f.status !== "accepted" || !f.peer_user_id) continue;
-      const isFed = Boolean(f.peer_domain && f.peer_domain !== acc.payload.home_domain);
-      const dm = acc.dms.find((d) => !d.is_group && d.peer_id === f.peer_user_id);
-      rawFriends.push({
-        id: `${acc.accountKey}::${f.peer_user_id}`,
-        accountKey: acc.accountKey,
-        peerUserId: f.peer_user_id,
-        peerHandle: f.peer_handle,
-        displayName: f.display_name || f.peer_handle,
-        serverName: acc.payload.server_name,
-        presence: isFed && f.presence === null ? "unknown" : toDisplayPresence(f.presence),
-        isFederated: isFed,
-        dmChannelId: dm?.channel_id,
-        unreadCount: dm?.unread_count ?? 0,
-      });
-    }
-  }
-
-  // Apply Pidgin-style local meta-contacts
-  const consumed = new Set<string>();
-  const consolidated: ConsolidatedFriend[] = [];
-  for (const mc of props.metaContacts) {
-    const matches = mc.members
-      .map((m) => rawFriends.find((rf) => rf.accountKey === m.accountKey && rf.peerUserId === m.peerUserId))
-      .filter((x): x is ConsolidatedFriend => Boolean(x));
-    if (matches.length === 0) continue;
-    matches.sort((a, b) => PRESENCE_RANK[a.presence] - PRESENCE_RANK[b.presence]);
-    const primary = matches[0];
-    for (const m of matches) consumed.add(m.id);
-    consolidated.push({
-      ...primary,
-      id: `meta::${mc.id}`,
-      displayName: mc.displayName,
-      unreadCount: matches.reduce((s, m) => s + m.unreadCount, 0),
-      metaContactId: mc.id,
-      members: matches.map((m) => ({
-        accountKey: m.accountKey,
-        peerUserId: m.peerUserId,
-        peerHandle: m.peerHandle,
-        serverName: m.serverName,
-        presence: m.presence,
-      })),
-    });
-  }
-  for (const rf of rawFriends) {
-    if (!consumed.has(rf.id)) consolidated.push(rf);
-  }
-  consolidated.sort(
-    (a, b) =>
-      PRESENCE_RANK[a.presence] - PRESENCE_RANK[b.presence] ||
-      a.displayName.localeCompare(b.displayName),
+  const visibleAccounts = useMemo(
+    () => (serverFilter ? props.accounts.filter((a) => a.accountKey === serverFilter) : props.accounts),
+    [props.accounts, serverFilter],
   );
 
-  const onlineFriends = consolidated.filter((f) => f.presence !== "offline");
-  const offlineFriends = consolidated.filter((f) => f.presence === "offline");
+  const { pendingIncoming, pendingOutgoing, onlineFriends, offlineFriends } = useMemo(() => {
+    const rawFriends: ConsolidatedFriend[] = [];
+    const incoming: Array<{ accountKey: string; peerUserId: string; handle: string; serverName: string }> = [];
+    const outgoing: Array<{ accountKey: string; peerUserId: string; handle: string; serverName: string }> = [];
+
+    for (const acc of visibleAccounts) {
+      for (const f of acc.friends) {
+        if (f.status === "pending_incoming" && f.peer_user_id) {
+          incoming.push({
+            accountKey: acc.accountKey,
+            peerUserId: f.peer_user_id,
+            handle: f.peer_handle,
+            serverName: acc.payload.server_name,
+          });
+          continue;
+        }
+        if (f.status === "pending_outgoing" && f.peer_user_id) {
+          outgoing.push({
+            accountKey: acc.accountKey,
+            peerUserId: f.peer_user_id,
+            handle: f.peer_handle,
+            serverName: acc.payload.server_name,
+          });
+          continue;
+        }
+        if (f.status !== "accepted" || !f.peer_user_id) continue;
+        const isFed = Boolean(f.peer_domain && f.peer_domain !== acc.payload.home_domain);
+        const dm = acc.dms.find((d) => !d.is_group && d.peer_id === f.peer_user_id);
+        rawFriends.push({
+          id: `${acc.accountKey}::${f.peer_user_id}`,
+          accountKey: acc.accountKey,
+          peerUserId: f.peer_user_id,
+          peerHandle: f.peer_handle,
+          displayName: f.display_name || f.peer_handle,
+          serverName: acc.payload.server_name,
+          presence: isFed && f.presence === null ? "unknown" : toDisplayPresence(f.presence),
+          isFederated: isFed,
+          dmChannelId: dm?.channel_id,
+          unreadCount: dm?.unread_count ?? 0,
+        });
+      }
+    }
+
+    const consumed = new Set<string>();
+    const consolidated: ConsolidatedFriend[] = [];
+    for (const mc of props.metaContacts) {
+      const matches = mc.members
+        .map((m) => rawFriends.find((rf) => rf.accountKey === m.accountKey && rf.peerUserId === m.peerUserId))
+        .filter((x): x is ConsolidatedFriend => Boolean(x));
+      if (matches.length === 0) continue;
+      matches.sort((a, b) => PRESENCE_RANK[a.presence] - PRESENCE_RANK[b.presence]);
+      const primary = matches[0];
+      for (const m of matches) consumed.add(m.id);
+      consolidated.push({
+        ...primary,
+        id: `meta::${mc.id}`,
+        displayName: mc.displayName,
+        unreadCount: matches.reduce((s, m) => s + m.unreadCount, 0),
+        metaContactId: mc.id,
+        members: matches.map((m) => ({
+          accountKey: m.accountKey,
+          peerUserId: m.peerUserId,
+          peerHandle: m.peerHandle,
+          serverName: m.serverName,
+          presence: m.presence,
+        })),
+      });
+    }
+    for (const rf of rawFriends) {
+      if (!consumed.has(rf.id)) consolidated.push(rf);
+    }
+    consolidated.sort(
+      (a, b) =>
+        PRESENCE_RANK[a.presence] - PRESENCE_RANK[b.presence] ||
+        a.displayName.localeCompare(b.displayName),
+    );
+
+    return {
+      pendingIncoming: incoming,
+      pendingOutgoing: outgoing,
+      onlineFriends: consolidated.filter((f) => f.presence !== "offline"),
+      offlineFriends: consolidated.filter((f) => f.presence === "offline"),
+    };
+  }, [visibleAccounts, props.metaContacts]);
 
   const openFriend = async (f: ConsolidatedFriend, forcePopout = false) => {
     const acc = props.accounts.find((a) => a.accountKey === f.accountKey);
@@ -205,8 +297,8 @@ export function Sidebar(props: Props) {
       try {
         const dm = await acc.client.createDm({ peerUserId: f.peerUserId });
         channelId = dm.channel_id;
+        await props.onDmCreated(acc.accountKey, dm.channel_id);
         void props.onMarkRead(acc.accountKey, dm.channel_id);
-        await acc.client.fetchAndUnwrapEnvelopes(dm.channel_id, 1).catch(() => 0);
       } catch {
         return;
       }
@@ -296,32 +388,44 @@ export function Sidebar(props: Props) {
     }
   };
 
+  const rowClass = (rowId: string, convKey: string | null, extra?: string) => {
+    const cls = ["buddy-row"];
+    if (convKey && convKey === props.activeConvKey) cls.push("active");
+    if (selectedRowId === rowId) cls.push("selected");
+    if (extra) cls.push(extra);
+    return cls.join(" ");
+  };
+
   return (
     <aside class="sidebar">
       <div class="account-strip">
-        <div class="brand-mark" style={{ flex: 1 }}>
+        <div class="brand-mark brand-mark-flex">
           <span class="brand-dot" />
           Campfire Pager
         </div>
-        <button class="icon-btn" title="Add Account / Server" onClick={props.onOpenAddAccount}>
-          +
+        <button
+          class="icon-btn"
+          title={props.prefs.layout_mode === "compact" ? "Switch to Full Mode" : "Switch to Compact Pager Mode"}
+          aria-label={props.prefs.layout_mode === "compact" ? "Switch to Full Mode" : "Switch to Compact Pager Mode"}
+          onClick={() =>
+            props.onUpdatePrefs({ layout_mode: props.prefs.layout_mode === "compact" ? "full" : "compact" })
+          }
+        >
+          {props.prefs.layout_mode === "compact" ? <IconFullLayout /> : <IconCompactLayout />}
         </button>
-        <button class="icon-btn" title="Preferences" onClick={props.onOpenPreferences}>
-          ⚙
+        <button class="icon-btn" title="Add Account / Server" aria-label="Add Account or Server" onClick={props.onOpenAddAccount}>
+          <IconPlus />
+        </button>
+        <button class="icon-btn" title="Preferences" aria-label="Preferences" onClick={props.onOpenPreferences}>
+          <IconSettings />
         </button>
       </div>
 
       <div class="presence-row">
-        <select
-          class="presence-select"
+        <PresencePicker
           value={props.prefs.global_presence}
-          onChange={(e) => props.onGlobalPresence((e.target as HTMLSelectElement).value as PresenceStatus)}
-          aria-label="Global Presence"
-        >
-          <option value="online">● Online</option>
-          <option value="idle">● Idle</option>
-          <option value="dnd">● DND</option>
-        </select>
+          onChange={(next) => props.onGlobalPresence(next)}
+        />
         <div class="server-dots">
           {props.accounts.length > 1 && serverFilter && (
             <button class="server-dot-btn" onClick={() => setServerFilter(null)} title="Show all servers">
@@ -358,7 +462,7 @@ export function Sidebar(props: Props) {
               <span>Online ({onlineFriends.length})</span>
             </div>
             {onlineFriends.length === 0 && (
-              <div class="small muted" style={{ padding: "4px 8px" }}>
+              <div class="small muted sidebar-empty-note">
                 No buddies online right now.
               </div>
             )}
@@ -369,10 +473,18 @@ export function Sidebar(props: Props) {
                 <button
                   key={f.id}
                   type="button"
-                  class={convKey && convKey === props.activeConvKey ? "buddy-row active" : "buddy-row"}
+                  class={rowClass(f.id, convKey)}
+                  onClick={() => setSelectedRowId(f.id)}
                   onDblClick={() => void openFriend(f, props.prefs.double_click_action === "pop_out")}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void openFriend(f, props.prefs.double_click_action === "pop_out");
+                    }
+                  }}
                   onContextMenu={(e) => {
                     e.preventDefault();
+                    setSelectedRowId(f.id);
                     props.onContextMenu(e.clientX, e.clientY, friendContextItems(f));
                   }}
                 >
@@ -391,10 +503,10 @@ export function Sidebar(props: Props) {
               );
             })}
 
-            <div class="section-header" style={{ marginTop: "8px" }}>
+            <div class="section-header section-header-spaced">
               <span>Group DMs</span>
-              <button class="icon-btn" title="New Group DM" onClick={props.onOpenNewGroupDm}>
-                +
+              <button class="icon-btn" title="New Group DM" aria-label="New Group DM" onClick={props.onOpenNewGroupDm}>
+                <IconPlus size={14} />
               </button>
             </div>
             {visibleAccounts.flatMap((acc) =>
@@ -403,51 +515,36 @@ export function Sidebar(props: Props) {
                 .map((dm) => {
                   const convKey = `${acc.accountKey}::${dm.channel_id}`;
                   const title = dm.peer_display_name || `Group (${dm.participants.length})`;
+                  const openGroup = (forcePopout = props.prefs.double_click_action === "pop_out") =>
+                    props.onOpenConversation(
+                      {
+                        accountKey: acc.accountKey,
+                        channelId: dm.channel_id,
+                        kind: "group_dm",
+                        title,
+                        serverName: acc.payload.server_name,
+                      },
+                      forcePopout,
+                    );
                   return (
                     <button
                       key={convKey}
                       type="button"
-                      class={convKey === props.activeConvKey ? "buddy-row active" : "buddy-row"}
-                      onDblClick={() =>
-                        props.onOpenConversation(
-                          {
-                            accountKey: acc.accountKey,
-                            channelId: dm.channel_id,
-                            kind: "group_dm",
-                            title,
-                            serverName: acc.payload.server_name,
-                          },
-                          props.prefs.double_click_action === "pop_out",
-                        )
-                      }
+                      class={rowClass(convKey, convKey)}
+                      onClick={() => setSelectedRowId(convKey)}
+                      onDblClick={() => openGroup()}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          openGroup();
+                        }
+                      }}
                       onContextMenu={(e) => {
                         e.preventDefault();
+                        setSelectedRowId(convKey);
                         props.onContextMenu(e.clientX, e.clientY, [
-                          {
-                            label: "Open Chat",
-                            onClick: () =>
-                              props.onOpenConversation({
-                                accountKey: acc.accountKey,
-                                channelId: dm.channel_id,
-                                kind: "group_dm",
-                                title,
-                                serverName: acc.payload.server_name,
-                              }),
-                          },
-                          {
-                            label: "Pop Out Chat",
-                            onClick: () =>
-                              props.onOpenConversation(
-                                {
-                                  accountKey: acc.accountKey,
-                                  channelId: dm.channel_id,
-                                  kind: "group_dm",
-                                  title,
-                                  serverName: acc.payload.server_name,
-                                },
-                                true,
-                              ),
-                          },
+                          { label: "Open Chat", onClick: () => openGroup(false) },
+                          { label: "Pop Out Chat", onClick: () => openGroup(true) },
                           { separator: true, label: "" },
                           { label: "Start Audio Call", onClick: () => props.onStartCall(acc.accountKey, dm.dm_id, false, title) },
                           { label: "Start Video Call", onClick: () => props.onStartCall(acc.accountKey, dm.dm_id, true, title) },
@@ -472,7 +569,7 @@ export function Sidebar(props: Props) {
 
             {(pendingIncoming.length > 0 || pendingOutgoing.length > 0) && (
               <>
-                <div class="section-header" style={{ marginTop: "8px" }}>
+                <div class="section-header section-header-spaced">
                   <span>Pending ({pendingIncoming.length + pendingOutgoing.length})</span>
                 </div>
                 {pendingIncoming.map((p) => (
@@ -481,11 +578,11 @@ export function Sidebar(props: Props) {
                       <span class="buddy-name">{p.handle}</span>
                       <span class="buddy-sub">Incoming · {p.serverName}</span>
                     </div>
-                    <button class="btn btn-primary" onClick={() => void props.onAcceptFriend(p.accountKey, p.peerUserId)}>
-                      ✓
+                    <button class="btn btn-primary" aria-label={`Accept ${p.handle}`} onClick={() => void props.onAcceptFriend(p.accountKey, p.peerUserId)}>
+                      <IconCheck size={14} />
                     </button>
-                    <button class="btn" onClick={() => void props.onRemoveFriend(p.accountKey, p.peerUserId)}>
-                      ×
+                    <button class="btn" aria-label={`Decline ${p.handle}`} onClick={() => void props.onRemoveFriend(p.accountKey, p.peerUserId)}>
+                      <IconClose size={14} />
                     </button>
                   </div>
                 ))}
@@ -503,12 +600,12 @@ export function Sidebar(props: Props) {
               </>
             )}
 
-            <div class="section-header" style={{ marginTop: "8px" }}>
+            <div class="section-header section-header-spaced">
               <button
                 class="section-toggle"
                 onClick={() => props.onUpdatePrefs({ collapse_offline_group: !props.prefs.collapse_offline_group })}
               >
-                <span>{props.prefs.collapse_offline_group ? "▸" : "▾"}</span>
+                {props.prefs.collapse_offline_group ? <IconChevronRight size={13} /> : <IconChevronDown size={13} />}
                 <span>Offline ({offlineFriends.length})</span>
               </button>
             </div>
@@ -520,11 +617,18 @@ export function Sidebar(props: Props) {
                   <button
                     key={f.id}
                     type="button"
-                    class={convKey && convKey === props.activeConvKey ? "buddy-row active" : "buddy-row"}
-                    style={{ opacity: 0.72 }}
+                    class={rowClass(f.id, convKey, "buddy-offline")}
+                    onClick={() => setSelectedRowId(f.id)}
                     onDblClick={() => void openFriend(f, props.prefs.double_click_action === "pop_out")}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        void openFriend(f, props.prefs.double_click_action === "pop_out");
+                      }
+                    }}
                     onContextMenu={(e) => {
                       e.preventDefault();
+                      setSelectedRowId(f.id);
                       props.onContextMenu(e.clientX, e.clientY, friendContextItems(f));
                     }}
                   >
@@ -545,58 +649,43 @@ export function Sidebar(props: Props) {
           visibleAccounts.map((acc) => {
             const textChannels = acc.channels.filter((c) => c.type === "text");
             return (
-              <div key={acc.accountKey} style={{ marginBottom: "8px" }}>
+              <div key={acc.accountKey} class="channel-group">
                 <div class="section-header">
                   <span>{acc.payload.server_name} ({acc.payload.username})</span>
                 </div>
                 {textChannels.map((ch) => {
                   const rs = acc.readStates.get(ch.id);
                   const convKey = `${acc.accountKey}::${ch.id}`;
+                  const openChan = (forcePopout = props.prefs.double_click_action === "pop_out") =>
+                    props.onOpenConversation(
+                      {
+                        accountKey: acc.accountKey,
+                        channelId: ch.id,
+                        kind: "channel",
+                        title: `#${ch.name}`,
+                        serverName: acc.payload.server_name,
+                      },
+                      forcePopout,
+                    );
                   return (
                     <button
                       key={ch.id}
                       type="button"
-                      class={convKey === props.activeConvKey ? "buddy-row active" : "buddy-row"}
-                      onDblClick={() =>
-                        props.onOpenConversation(
-                          {
-                            accountKey: acc.accountKey,
-                            channelId: ch.id,
-                            kind: "channel",
-                            title: `#${ch.name}`,
-                            serverName: acc.payload.server_name,
-                          },
-                          props.prefs.double_click_action === "pop_out",
-                        )
-                      }
+                      class={rowClass(convKey, convKey)}
+                      onClick={() => setSelectedRowId(convKey)}
+                      onDblClick={() => openChan()}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          openChan();
+                        }
+                      }}
                       onContextMenu={(e) => {
                         e.preventDefault();
+                        setSelectedRowId(convKey);
                         props.onContextMenu(e.clientX, e.clientY, [
-                          {
-                            label: "Open Channel",
-                            onClick: () =>
-                              props.onOpenConversation({
-                                accountKey: acc.accountKey,
-                                channelId: ch.id,
-                                kind: "channel",
-                                title: `#${ch.name}`,
-                                serverName: acc.payload.server_name,
-                              }),
-                          },
-                          {
-                            label: "Pop Out Chat",
-                            onClick: () =>
-                              props.onOpenConversation(
-                                {
-                                  accountKey: acc.accountKey,
-                                  channelId: ch.id,
-                                  kind: "channel",
-                                  title: `#${ch.name}`,
-                                  serverName: acc.payload.server_name,
-                                },
-                                true,
-                              ),
-                          },
+                          { label: "Open Channel", onClick: () => openChan(false) },
+                          { label: "Pop Out Chat", onClick: () => openChan(true) },
                           {
                             label: rs?.muted ? "Unmute Channel" : "Mute Channel",
                             onClick: () => void props.onToggleMute(acc.accountKey, ch.id, !rs?.muted),
@@ -612,7 +701,11 @@ export function Sidebar(props: Props) {
                       <div class="buddy-meta">
                         <span class="buddy-name">{ch.name}</span>
                       </div>
-                      {rs?.muted && <span class="small muted">🔇</span>}
+                      {rs?.muted && (
+                        <span class="small muted inline-icon-label" title="Muted">
+                          <IconVolumeOff size={14} />
+                        </span>
+                      )}
                       {rs && !rs.muted && rs.unread_count > 0 && (
                         <span class="unread-pill">{rs.unread_count}</span>
                       )}
@@ -631,6 +724,7 @@ export function Sidebar(props: Props) {
               class="presence-select"
               value={addAccountKey || props.accounts[0]?.accountKey}
               onChange={(e) => setAddAccountKey((e.target as HTMLSelectElement).value)}
+              aria-label="Account for friend request"
             >
               {props.accounts.map((a) => (
                 <option key={a.accountKey} value={a.accountKey}>
@@ -650,7 +744,7 @@ export function Sidebar(props: Props) {
               Add
             </button>
           </div>
-          {addErr && <div class="small" style={{ color: "var(--danger)" }}>{addErr}</div>}
+          {addErr && <div class="small text-danger">{addErr}</div>}
         </form>
       )}
     </aside>

@@ -1,13 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import {
-  ExternalE2EEKeyProvider,
-  isE2EESupported,
-  Room,
-  RoomEvent,
-  Track,
-  type LocalParticipant,
-  type RemoteParticipant,
-} from "livekit-client";
+import type { LocalParticipant, RemoteParticipant, Room } from "livekit-client";
 import type { AccountRuntimeState } from "./accountManager";
 
 export interface CallParticipantTile {
@@ -65,8 +57,8 @@ export class CallManager {
       let audioTrack: MediaStreamTrack | null = null;
       for (const pub of p.trackPublications.values()) {
         const mst = pub.track?.mediaStreamTrack ?? null;
-        if (pub.kind === Track.Kind.Video && mst) videoTrack = mst;
-        if (pub.kind === Track.Kind.Audio && mst && !isLocal) audioTrack = mst;
+        if (pub.kind === "video" && mst) videoTrack = mst;
+        if (pub.kind === "audio" && mst && !isLocal) audioTrack = mst;
       }
       tiles.push({
         identity: p.identity,
@@ -95,8 +87,11 @@ export class CallManager {
   ): Promise<void> {
     await this.leaveCall(acc);
 
+    // Lazy-load livekit-client only when placing/accepting a call to minimize startup bundle & RSS.
+    const lk = await import("livekit-client");
+
     // Fail-closed: refuse unencrypted calls when SFrame E2EE is unavailable.
-    if (!isE2EESupported()) {
+    if (!lk.isE2EESupported()) {
       throw new Error(
         "WebView does not support SFrame E2EE (RTCRtpScriptTransform). Refusing unencrypted media call.",
       );
@@ -108,77 +103,84 @@ export class CallManager {
       throw new Error("Missing 32-byte SFrame MEK; refusing unencrypted media call.");
     }
 
-    let connectUrl = joined.livekit_url;
-    if (acc.payload.ca_pem) {
-      const proxied = await invoke<{ proxy_id: string; local_ws_url: string }>("proxy_start_wss", {
-        targetWssUrl: joined.livekit_url,
-        serverUrl: acc.payload.server_url,
+    try {
+      let connectUrl = joined.livekit_url;
+      if (acc.payload.ca_pem) {
+        const proxied = await invoke<{ proxy_id: string; local_ws_url: string }>("proxy_start_wss", {
+          targetWssUrl: joined.livekit_url,
+          serverUrl: acc.payload.server_url,
+        });
+        this.proxyId = proxied.proxy_id;
+        connectUrl = proxied.local_ws_url;
+      }
+
+      const keyProvider = new lk.ExternalE2EEKeyProvider();
+      const mekCopy = new Uint8Array(mek.byteLength);
+      mekCopy.set(mek);
+      await keyProvider.setKey(mekCopy.buffer);
+      mekCopy.fill(0);
+
+      const worker = new Worker(
+        new URL("livekit-client/e2ee-worker", import.meta.url),
+        { type: "module" },
+      );
+      this.worker = worker;
+
+      const room = new lk.Room({
+        e2ee: { keyProvider, worker },
+        adaptiveStream: isVideo,
       });
-      this.proxyId = proxied.proxy_id;
-      connectUrl = proxied.local_ws_url;
-    }
+      this.room = room;
 
-    const keyProvider = new ExternalE2EEKeyProvider();
-    const mekCopy = new Uint8Array(mek.byteLength);
-    mekCopy.set(mek);
-    await keyProvider.setKey(mekCopy.buffer);
-    mekCopy.fill(0);
+      room.on(lk.RoomEvent.ParticipantConnected, () => this.syncParticipants());
+      room.on(lk.RoomEvent.ParticipantDisconnected, () => this.syncParticipants());
+      room.on(lk.RoomEvent.TrackSubscribed, () => this.syncParticipants());
+      room.on(lk.RoomEvent.TrackUnsubscribed, () => this.syncParticipants());
+      room.on(lk.RoomEvent.LocalTrackPublished, () => this.syncParticipants());
+      room.on(lk.RoomEvent.Disconnected, () => {
+        void this.cleanupResources();
+        this.active = null;
+        this.emit();
+      });
 
-    const worker = new Worker(
-      new URL("livekit-client/e2ee-worker", import.meta.url),
-      { type: "module" },
-    );
-    this.worker = worker;
+      await room.connect(connectUrl, joined.token);
+      await room.setE2EEEnabled(true);
+      if (preferredDevices && navigator.mediaDevices?.enumerateDevices) {
+        const devices = await navigator.mediaDevices.enumerateDevices().catch(() => []);
+        const applyByLabel = async (kind: MediaDeviceKind, label?: string) => {
+          if (!label || label === "Default") return;
+          const match = devices.find((d) => d.kind === kind && d.label === label);
+          if (match?.deviceId) {
+            await room.switchActiveDevice(kind, match.deviceId).catch(() => {});
+          }
+        };
+        await applyByLabel("audioinput", preferredDevices.input);
+        await applyByLabel("audiooutput", preferredDevices.output);
+        await applyByLabel("videoinput", preferredDevices.video);
+      }
+      await room.localParticipant.setMicrophoneEnabled(true);
+      if (isVideo) {
+        await room.localParticipant.setCameraEnabled(true);
+      }
 
-    const room = new Room({
-      e2ee: { keyProvider, worker },
-      adaptiveStream: isVideo,
-    });
-    this.room = room;
-
-    room.on(RoomEvent.ParticipantConnected, () => this.syncParticipants());
-    room.on(RoomEvent.ParticipantDisconnected, () => this.syncParticipants());
-    room.on(RoomEvent.TrackSubscribed, () => this.syncParticipants());
-    room.on(RoomEvent.TrackUnsubscribed, () => this.syncParticipants());
-    room.on(RoomEvent.LocalTrackPublished, () => this.syncParticipants());
-    room.on(RoomEvent.Disconnected, () => {
-      void this.cleanupResources();
+      this.active = {
+        accountKey: acc.accountKey,
+        dmId,
+        callId,
+        title,
+        isVideo,
+        e2eeActive: true,
+        micMuted: false,
+        camEnabled: isVideo,
+        participants: [],
+      };
+      this.syncParticipants();
+    } catch (err) {
+      await this.cleanupResources();
       this.active = null;
       this.emit();
-    });
-
-    await room.connect(connectUrl, joined.token);
-    await room.setE2EEEnabled(true);
-    if (preferredDevices && navigator.mediaDevices?.enumerateDevices) {
-      const devices = await navigator.mediaDevices.enumerateDevices().catch(() => []);
-      const applyByLabel = async (kind: MediaDeviceKind, label?: string) => {
-        if (!label || label === "Default") return;
-        const match = devices.find((d) => d.kind === kind && d.label === label);
-        if (match?.deviceId) {
-          await room.switchActiveDevice(kind, match.deviceId).catch(() => {});
-        }
-      };
-      await applyByLabel("audioinput", preferredDevices.input);
-      await applyByLabel("audiooutput", preferredDevices.output);
-      await applyByLabel("videoinput", preferredDevices.video);
+      throw err;
     }
-    await room.localParticipant.setMicrophoneEnabled(true);
-    if (isVideo) {
-      await room.localParticipant.setCameraEnabled(true);
-    }
-
-    this.active = {
-      accountKey: acc.accountKey,
-      dmId,
-      callId,
-      title,
-      isVideo,
-      e2eeActive: true,
-      micMuted: false,
-      camEnabled: isVideo,
-      participants: [],
-    };
-    this.syncParticipants();
   }
 
   async switchDevice(kind: "audioinput" | "audiooutput" | "videoinput", deviceId: string): Promise<void> {
