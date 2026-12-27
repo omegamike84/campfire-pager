@@ -1,0 +1,575 @@
+import { useState } from "preact/hooks";
+import {
+  generateMnemonic24,
+  normalizeServerPinKey,
+  pickSpotCheckIndices,
+  PortableMfaRequiredError,
+  type ServerInfo,
+} from "@campfire/sdk/browser";
+import { setServerCaPem } from "../sdk/tauriAdapters";
+import { normalizeServerUrl } from "../sdk/storeClient";
+import { serializeKeypairPayload, type AccountManager } from "../services/accountManager";
+import type { PersistedAccountPayload } from "../types";
+
+type AuthMode = "login" | "register" | "claim";
+
+interface Props {
+  manager: AccountManager;
+  canClose: boolean;
+  onClose: () => void;
+  onSuccess: (message: string) => void;
+}
+
+export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props) {
+  const [step, setStep] = useState<"server" | "auth" | "backup">("server");
+  const [serverInput, setServerInput] = useState("");
+  const [caPem, setCaPem] = useState("");
+  const [showCaPem, setShowCaPem] = useState(false);
+  const [normalizedUrl, setNormalizedUrl] = useState("");
+  const [serverInfo, setServerInfo] = useState<ServerInfo | null>(null);
+  const [tofuStatus, setTofuStatus] = useState<"new" | "matched" | "mismatch">("new");
+  const [pinnedFp, setPinnedFp] = useState<string | null>(null);
+  const [tofuConfirmed, setTofuConfirmed] = useState(false);
+
+  const [mode, setMode] = useState<AuthMode>("login");
+  const [username, setUsername] = useState("");
+  const [displayName, setDisplayName] = useState("");
+  const [password, setPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [inviteCode, setInviteCode] = useState("");
+  const [serverPassword, setServerPassword] = useState("");
+  const [claimToken, setClaimToken] = useState("");
+  const [deviceLabel, setDeviceLabel] = useState("Campfire Pager");
+
+  const [mfaNeeded, setMfaNeeded] = useState(false);
+  const [mfaCode, setMfaCode] = useState("");
+  const [mfaIsBackup, setMfaIsBackup] = useState(false);
+
+  const [mnemonic, setMnemonic] = useState("");
+  const [spotIndices, setSpotIndices] = useState<number[]>([]);
+  const [spotInputs, setSpotInputs] = useState<Record<number, string>>({});
+  const [copiedBackup, setCopiedBackup] = useState(false);
+
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const handleDiscover = async (e: Event) => {
+    e.preventDefault();
+    setError(null);
+    setBusy(true);
+    try {
+      const norm = normalizeServerUrl(serverInput);
+      await setServerCaPem(norm, caPem.trim() || null);
+      const tmp = manager.createTemporaryClient(norm);
+      const info = await tmp.getInfo(false);
+      const pinKey = normalizeServerPinKey(norm);
+      const existing = await manager.tofuStore.get(pinKey);
+      const actualFp = info.server_sig_fingerprint_sha384.trim().toLowerCase();
+      setNormalizedUrl(norm);
+      setServerInfo(info);
+      setPinnedFp(existing ?? null);
+      if (existing !== undefined) {
+        if (existing.toLowerCase() === actualFp) {
+          setTofuStatus("matched");
+          setTofuConfirmed(true);
+        } else {
+          setTofuStatus("mismatch");
+          setTofuConfirmed(false);
+          setError(
+            `SECURITY WARNING: Server PQ identity key CHANGED! Pinned ${existing.slice(0, 16)}…, received ${actualFp.slice(0, 16)}…. Connection blocked.`,
+          );
+        }
+      } else {
+        setTofuStatus("new");
+        setTofuConfirmed(false);
+      }
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const proceedToAuth = async () => {
+    if (!serverInfo || !tofuConfirmed || tofuStatus === "mismatch") return;
+    setError(null);
+    try {
+      await manager.tofuStore.verifyServerInfo(serverInfo, normalizedUrl);
+      setStep("auth");
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
+  const startBackupFlow = async () => {
+    if (password.length < 10) {
+      setError("Password must be at least 10 characters.");
+      return;
+    }
+    if (password !== confirmPassword) {
+      setError("Passwords do not match.");
+      return;
+    }
+    if (mode === "register") {
+      if (!username.trim()) {
+        setError("Username is required.");
+        return;
+      }
+      if (serverInfo?.require_invite && !inviteCode.trim()) {
+        setError("This server requires an invite code.");
+        return;
+      }
+    } else if (mode === "claim" && !claimToken.trim()) {
+      setError("Admin claim token is required.");
+      return;
+    }
+    setError(null);
+    const words = await generateMnemonic24();
+    setMnemonic(words);
+    setSpotIndices(pickSpotCheckIndices(3));
+    setSpotInputs({});
+    setCopiedBackup(false);
+    setStep("backup");
+  };
+
+  const handleLogin = async (e: Event) => {
+    e.preventDefault();
+    setError(null);
+    if (mode === "register" || mode === "claim") {
+      await startBackupFlow();
+      return;
+    }
+    if (!serverInfo) return;
+    setBusy(true);
+    try {
+      const client = manager.createTemporaryClient(normalizedUrl);
+      const res = await client.login({
+        username: username.trim().toLowerCase(),
+        password,
+        totpCode: mfaNeeded && !mfaIsBackup ? mfaCode.trim() : null,
+        backupCode: mfaNeeded && mfaIsBackup ? mfaCode.trim() : null,
+        registerDeviceIfNew: true,
+        deviceLabel: deviceLabel.trim() || "Campfire Pager",
+      });
+      const userObj = (res.user ?? {}) as Record<string, any>;
+      const kp = serializeKeypairPayload(client);
+      const payload: PersistedAccountPayload = {
+        user_id: String(userObj.id ?? client.userId ?? ""),
+        username: String(userObj.username ?? username.trim().toLowerCase()),
+        display_name: String(userObj.display_name ?? username.trim()),
+        server_url: normalizedUrl,
+        server_name: serverInfo.community_name || new URL(normalizedUrl).host,
+        home_domain: String(userObj.home_domain ?? serverInfo.home_domain ?? new URL(normalizedUrl).host),
+        device_id: client.deviceId,
+        ...kp,
+        ca_pem: caPem.trim() || null,
+        max_upload_bytes: 25 * 1024 * 1024,
+        cek_keyring: client.exportKeyring(),
+        server_sig_fingerprint: serverInfo.server_sig_fingerprint_sha384,
+      };
+      await manager.addAndConnectAccount(payload, client, {
+        missingHistoricalKeys: Boolean(res.new_device_registered),
+      });
+      onSuccess(
+        res.new_device_registered
+          ? `Signed into ${payload.server_name}. Older message history needs an existing device to share epoch keys.`
+          : `Connected to ${payload.server_name} as ${payload.username}.`,
+      );
+      onClose();
+    } catch (err) {
+      if (err instanceof PortableMfaRequiredError || String(err).toLowerCase().includes("mfa_required")) {
+        setMfaNeeded(true);
+        setError("Two-factor authentication required. Enter your 6-digit code or a backup code.");
+      } else {
+        setError(String(err));
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleFinalizeBackup = async (e: Event) => {
+    e.preventDefault();
+    if (!serverInfo) return;
+    const words = mnemonic.split(" ");
+    for (const idx of spotIndices) {
+      if ((spotInputs[idx] ?? "").trim().toLowerCase() !== words[idx]) {
+        setError(`Word #${idx + 1} does not match your recovery backup.`);
+        return;
+      }
+    }
+    setError(null);
+    setBusy(true);
+    try {
+      const client = manager.createTemporaryClient(normalizedUrl);
+      const res =
+        mode === "register"
+          ? await client.register({
+              username: username.trim().toLowerCase(),
+              displayName: displayName.trim() || username.trim(),
+              password,
+              recoveryKey: mnemonic,
+              inviteCode: inviteCode.trim() || null,
+              serverPassword: serverPassword || null,
+              deviceLabel: deviceLabel.trim() || "Campfire Pager",
+            })
+          : await client.claimAccount({
+              claimToken: claimToken.trim(),
+              password,
+              recoveryKey: mnemonic,
+              deviceLabel: deviceLabel.trim() || "Campfire Pager",
+            });
+      const userObj = (res.user ?? {}) as Record<string, any>;
+      const kp = serializeKeypairPayload(client);
+      const payload: PersistedAccountPayload = {
+        user_id: String(userObj.id ?? client.userId ?? ""),
+        username: String(userObj.username ?? username.trim().toLowerCase()),
+        display_name: String((userObj.display_name ?? displayName.trim()) || username.trim()),
+        server_url: normalizedUrl,
+        server_name: serverInfo.community_name || new URL(normalizedUrl).host,
+        home_domain: String(userObj.home_domain ?? serverInfo.home_domain ?? new URL(normalizedUrl).host),
+        device_id: client.deviceId,
+        ...kp,
+        ca_pem: caPem.trim() || null,
+        max_upload_bytes: 25 * 1024 * 1024,
+        cek_keyring: client.exportKeyring(),
+        server_sig_fingerprint: serverInfo.server_sig_fingerprint_sha384,
+      };
+      await manager.addAndConnectAccount(payload, client);
+      onSuccess(`Account ${payload.username} connected to ${payload.server_name}.`);
+      onClose();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const downloadBackup = () => {
+    const content = [
+      `Campfire Recovery Backup — ${serverInfo?.community_name ?? normalizedUrl}`,
+      `Server: ${normalizedUrl}`,
+      `Username: ${username.trim().toLowerCase()}`,
+      `Created: ${new Date().toISOString()}`,
+      "",
+      "24-Word BIP-39 Recovery Key (keep offline and private):",
+      mnemonic,
+      "",
+    ].join("\n");
+    const blob = new Blob([content], { type: "text/plain" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `campfire-recovery-${username.trim().toLowerCase() || "account"}.txt`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const mnemonicWords = mnemonic ? mnemonic.split(" ") : [];
+
+  return (
+    <div class="modal-backdrop">
+      <div class="panel-card modal-card modal-lg">
+        <div class="modal-header">
+          <div>
+            <h2 class="panel-title">Add Campfire Server & Account</h2>
+            <p class="muted small">
+              {step === "server" && "Step 1 of 2 — Discover server & verify PQ identity (TOFU)"}
+              {step === "auth" && `Step 2 of 2 — ${serverInfo?.community_name ?? normalizedUrl}`}
+              {step === "backup" && "Save & verify your 24-word PQ Recovery Key"}
+            </p>
+          </div>
+          {canClose && (
+            <button class="icon-btn" type="button" onClick={onClose} aria-label="Close">
+              ×
+            </button>
+          )}
+        </div>
+
+        {error && <div class="alert alert-danger">{error}</div>}
+
+        {step === "server" && (
+          <form class="stack" onSubmit={handleDiscover}>
+            <label class="field">
+              <span>Server URL</span>
+              <input
+                type="text"
+                value={serverInput}
+                onInput={(e) => setServerInput((e.target as HTMLInputElement).value)}
+                placeholder="https://campfire.example.org"
+                autoFocus
+                required
+              />
+            </label>
+            <button
+              type="button"
+              class="link-btn"
+              onClick={() => setShowCaPem(!showCaPem)}
+            >
+              {showCaPem ? "Hide LAN / Self-Signed CA PEM" : "LAN / Self-Signed Server? Attach Custom CA PEM"}
+            </button>
+            {showCaPem && (
+              <label class="field">
+                <span>Custom CA Certificate (PEM)</span>
+                <textarea
+                  rows={4}
+                  value={caPem}
+                  onInput={(e) => setCaPem((e.target as HTMLTextAreaElement).value)}
+                  placeholder="-----BEGIN CERTIFICATE-----"
+                />
+              </label>
+            )}
+            <div class="row-end">
+              <button class="btn btn-primary" type="submit" disabled={busy}>
+                {busy ? "Checking server…" : "Discover Server"}
+              </button>
+            </div>
+
+            {serverInfo && (
+              <div class="tofu-card">
+                <div class="tofu-title">{serverInfo.community_name}</div>
+                <div class="small muted">
+                  Version {serverInfo.server_version} · Suite: <code>{serverInfo.pqc_suite_version}</code>
+                  {serverInfo.require_invite ? " · Invite Required" : " · Open Registration"}
+                </div>
+                <div class="fingerprint-box">{serverInfo.server_sig_fingerprint_sha384}</div>
+                {tofuStatus === "mismatch" && (
+                  <div class="alert alert-danger">
+                    Pinned fingerprint mismatch (expected {pinnedFp?.slice(0, 24)}…). Refusing to connect.
+                  </div>
+                )}
+                {tofuStatus === "matched" && (
+                  <div class="small muted">Verified against pinned server key.</div>
+                )}
+                {tofuStatus === "new" && (
+                  <label class="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={tofuConfirmed}
+                      onChange={(e) => setTofuConfirmed((e.target as HTMLInputElement).checked)}
+                    />
+                    <span>I trust this server's SHA-384 Hybrid PQ identity fingerprint (TOFU pin).</span>
+                  </label>
+                )}
+                <div class="row-end">
+                  <button
+                    class="btn btn-primary"
+                    type="button"
+                    disabled={!tofuConfirmed || tofuStatus === "mismatch"}
+                    onClick={() => void proceedToAuth()}
+                  >
+                    Continue
+                  </button>
+                </div>
+              </div>
+            )}
+          </form>
+        )}
+
+        {step === "auth" && (
+          <form class="stack" onSubmit={handleLogin}>
+            <div class="segmented">
+              <button type="button" class={mode === "login" ? "seg active" : "seg"} onClick={() => { setMode("login"); setMfaNeeded(false); setError(null); }}>
+                Sign In
+              </button>
+              <button type="button" class={mode === "register" ? "seg active" : "seg"} onClick={() => { setMode("register"); setMfaNeeded(false); setError(null); }}>
+                Register New Account
+              </button>
+              <button type="button" class={mode === "claim" ? "seg active" : "seg"} onClick={() => { setMode("claim"); setMfaNeeded(false); setError(null); }}>
+                Claim Account
+              </button>
+            </div>
+
+            {mode === "claim" ? (
+              <label class="field">
+                <span>One-Time Admin Claim Token</span>
+                <input
+                  type="text"
+                  value={claimToken}
+                  onInput={(e) => setClaimToken((e.target as HTMLInputElement).value)}
+                  required
+                />
+              </label>
+            ) : (
+              <label class="field">
+                <span>Username</span>
+                <input
+                  type="text"
+                  value={username}
+                  onInput={(e) => setUsername((e.target as HTMLInputElement).value)}
+                  placeholder="alice"
+                  required
+                />
+              </label>
+            )}
+
+            {mode === "register" && (
+              <>
+                <label class="field">
+                  <span>Display Name</span>
+                  <input
+                    type="text"
+                    value={displayName}
+                    onInput={(e) => setDisplayName((e.target as HTMLInputElement).value)}
+                    placeholder="Alice"
+                  />
+                </label>
+                <label class="field">
+                  <span>
+                    Invite Code {serverInfo?.require_invite ? "(Required)" : "(Optional)"}
+                  </span>
+                  <input
+                    type="text"
+                    value={inviteCode}
+                    onInput={(e) => setInviteCode((e.target as HTMLInputElement).value)}
+                    required={Boolean(serverInfo?.require_invite)}
+                    placeholder="CAMP-XXXX-XXXX"
+                  />
+                </label>
+                <label class="field">
+                  <span>Server Password (if required by server)</span>
+                  <input
+                    type="password"
+                    value={serverPassword}
+                    onInput={(e) => setServerPassword((e.target as HTMLInputElement).value)}
+                  />
+                </label>
+              </>
+            )}
+
+            <label class="field">
+              <span>Password</span>
+              <input
+                type="password"
+                value={password}
+                onInput={(e) => setPassword((e.target as HTMLInputElement).value)}
+                required
+              />
+            </label>
+
+            {(mode === "register" || mode === "claim") && (
+              <label class="field">
+                <span>Confirm Password</span>
+                <input
+                  type="password"
+                  value={confirmPassword}
+                  onInput={(e) => setConfirmPassword((e.target as HTMLInputElement).value)}
+                  required
+                />
+              </label>
+            )}
+
+            <label class="field">
+              <span>Device Label</span>
+              <input
+                type="text"
+                value={deviceLabel}
+                onInput={(e) => setDeviceLabel((e.target as HTMLInputElement).value)}
+                placeholder="Campfire Pager"
+              />
+            </label>
+
+            {mode === "login" && mfaNeeded && (
+              <div class="tofu-card">
+                <label class="field">
+                  <span>{mfaIsBackup ? "Single-Use Backup Code" : "6-Digit Authenticator Code (TOTP)"}</span>
+                  <input
+                    type="text"
+                    value={mfaCode}
+                    onInput={(e) => setMfaCode((e.target as HTMLInputElement).value)}
+                    placeholder={mfaIsBackup ? "XXXX-XXXX" : "123456"}
+                    autoFocus
+                    required
+                  />
+                </label>
+                <button
+                  type="button"
+                  class="link-btn"
+                  onClick={() => {
+                    setMfaIsBackup(!mfaIsBackup);
+                    setMfaCode("");
+                  }}
+                >
+                  {mfaIsBackup ? "Use authenticator code instead" : "Use a single-use backup code"}
+                </button>
+              </div>
+            )}
+
+            <div class="row-between">
+              <button class="btn" type="button" onClick={() => setStep("server")}>
+                Back
+              </button>
+              <button class="btn btn-primary" type="submit" disabled={busy}>
+                {busy
+                  ? "Working (Argon2id + PQ)…"
+                  : mode === "login"
+                    ? "Sign In"
+                    : "Generate Recovery Key"}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {step === "backup" && (
+          <form class="stack" onSubmit={handleFinalizeBackup}>
+            <div class="alert alert-warning">
+              Write these 24 words down offline. Campfire is zero-knowledge — losing both your password and recovery key means losing access to encrypted history.
+            </div>
+            <div class="mnemonic-grid">
+              {mnemonicWords.map((w, i) => (
+                <div class="mnemonic-word" key={i}>
+                  <span class="muted">{i + 1}.</span> {w}
+                </div>
+              ))}
+            </div>
+            <div class="row-start">
+              <button
+                class="btn"
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard.writeText(mnemonic);
+                  setCopiedBackup(true);
+                }}
+              >
+                {copiedBackup ? "Copied" : "Copy 24 Words"}
+              </button>
+              <button class="btn" type="button" onClick={downloadBackup}>
+                Save Printable Backup (.txt)
+              </button>
+            </div>
+            <div class="tofu-card">
+              <div class="tofu-title">Spot-Check Verification</div>
+              <p class="small muted">Confirm these 3 words from your backup before creating your account:</p>
+              <div class="spot-grid">
+                {spotIndices.map((idx) => (
+                  <label class="field" key={idx}>
+                    <span>Word #{idx + 1}</span>
+                    <input
+                      type="text"
+                      value={spotInputs[idx] ?? ""}
+                      onInput={(e) =>
+                        setSpotInputs({
+                          ...spotInputs,
+                          [idx]: (e.target as HTMLInputElement).value,
+                        })
+                      }
+                      required
+                    />
+                  </label>
+                ))}
+              </div>
+            </div>
+            <div class="row-between">
+              <button class="btn" type="button" onClick={() => setStep("auth")}>
+                Back
+              </button>
+              <button class="btn btn-primary" type="submit" disabled={busy}>
+                {busy ? "Registering PQ identity…" : "Create & Connect Account"}
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
+    </div>
+  );
+}

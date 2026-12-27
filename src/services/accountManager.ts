@@ -1,0 +1,680 @@
+import {
+  b64Decode,
+  b64Encode,
+  CampfirePortableClient,
+  PortableTofuPinStore,
+  type Channel,
+  type DecryptedMessage,
+  type DmThread,
+  type FriendEntry,
+  type PresenceStatus,
+  type ReadState,
+  type WsLike,
+} from "@campfire/sdk/browser";
+import { createTauriCryptoProvider, createTauriFetch, createTauriWsFactory, setServerCaPem } from "../sdk/tauriAdapters";
+import {
+  makeAccountKey,
+  storeDeleteAccount,
+  storeListAccounts,
+  storeUpsertAccount,
+  storeUpsertMessages,
+  TauriPinStorage,
+} from "../sdk/storeClient";
+import type { CachedMessage, ConnectionState, PersistedAccountPayload } from "../types";
+
+export interface AccountRuntimeState {
+  accountKey: string;
+  payload: PersistedAccountPayload;
+  enabled: boolean;
+  connection: ConnectionState;
+  lastError: string | null;
+  effectivePresence: PresenceStatus;
+  client: CampfirePortableClient;
+  friends: FriendEntry[];
+  dms: DmThread[];
+  channels: Channel[];
+  readStates: Map<string, ReadState>;
+  missingHistoricalKeysNotice: boolean;
+}
+
+export type ManagerEvent =
+  | { type: "accounts_changed" }
+  | { type: "message"; accountKey: string; channelId: string; message: DecryptedMessage; raw: Record<string, any> }
+  | { type: "message_deleted"; accountKey: string; channelId: string; messageId: string }
+  | { type: "presence_change"; accountKey: string; userId: string; username: string; previous: string | null; next: string | null }
+  | { type: "friend_request"; accountKey: string; fromHandle: string }
+  | { type: "dm_call"; accountKey: string; payload: Record<string, any> }
+  | { type: "p2p_signal"; accountKey: string; payload: Record<string, any> }
+  | { type: "avatar_updated"; accountKey: string; userId: string; sha256: string | null }
+  | { type: "emoji_updated"; accountKey: string; action: string; shortcode: string }
+  | { type: "key_changed"; accountKey: string; userId: string; oldFp: string; newFp: string };
+
+const REFRESH_INTERVAL_MS = 10 * 60 * 1000; // proactive JWT refresh every 10 min
+
+function jwtExpMs(token?: string): number | null {
+  if (!token) return null;
+  const parts = token.split(".");
+  if (parts.length !== 3) return null;
+  try {
+    const b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+    const json = JSON.parse(atob(padded)) as { exp?: number };
+    return typeof json.exp === "number" ? json.exp * 1000 : null;
+  } catch {
+    return null;
+  }
+}
+
+export class AccountManager {
+  readonly crypto = createTauriCryptoProvider();
+  readonly fetchImpl = createTauriFetch();
+  readonly wsFactory = createTauriWsFactory();
+  readonly pinStorage = new TauriPinStorage();
+  readonly tofuStore = new PortableTofuPinStore(this.crypto, this.pinStorage);
+
+  private accounts = new Map<string, AccountRuntimeState>();
+  private wsMap = new Map<string, WsLike>();
+  private reconnectTimers = new Map<string, number>();
+  private reconnectAttempts = new Map<string, number>();
+  private refreshTimers = new Map<string, number>();
+  private pingTimer: number | null = null;
+  private listeners = new Set<(ev: ManagerEvent) => void>();
+  private globalPresence: PresenceStatus = "online";
+  private syncGlobalPresence = true;
+  private disposed = false;
+
+  onEvent(listener: (ev: ManagerEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  private emit(ev: ManagerEvent): void {
+    for (const fn of this.listeners) {
+      fn(ev);
+    }
+  }
+
+  getAccounts(): AccountRuntimeState[] {
+    return [...this.accounts.values()];
+  }
+
+  getAccount(accountKey: string): AccountRuntimeState | undefined {
+    return this.accounts.get(accountKey);
+  }
+
+  getTotalUnreadCount(): number {
+    let total = 0;
+    for (const acc of this.accounts.values()) {
+      for (const dm of acc.dms) {
+        if (!dm.muted) total += dm.unread_count || 0;
+      }
+      for (const rs of acc.readStates.values()) {
+        if (!rs.muted) total += rs.unread_count || 0;
+      }
+    }
+    return total;
+  }
+
+  async initialize(globalPresence: PresenceStatus, syncGlobalPresence: boolean): Promise<void> {
+    this.disposed = false;
+    this.globalPresence = globalPresence;
+    this.syncGlobalPresence = syncGlobalPresence;
+    await this.tofuStore.ensureLoaded();
+
+    const rows = await storeListAccounts();
+    for (const row of rows) {
+      if (row.payload.ca_pem) {
+        await setServerCaPem(row.payload.server_url, row.payload.ca_pem);
+      }
+      const client = this.buildClient(row.payload);
+      const state: AccountRuntimeState = {
+        accountKey: row.accountKey,
+        payload: row.payload,
+        enabled: row.enabled,
+        connection: row.enabled ? "connecting" : "offline",
+        lastError: null,
+        effectivePresence: syncGlobalPresence
+          ? globalPresence
+          : (row.payload.presence_override ?? globalPresence),
+        client,
+        friends: [],
+        dms: [],
+        channels: [],
+        readStates: new Map(),
+        missingHistoricalKeysNotice: false,
+      };
+      this.accounts.set(row.accountKey, state);
+      if (row.enabled) {
+        void this.startAccountSession(row.accountKey);
+      }
+    }
+    this.startPingLoop();
+    this.emit({ type: "accounts_changed" });
+  }
+
+  private buildClient(payload: PersistedAccountPayload): CampfirePortableClient {
+    const client = new CampfirePortableClient(payload.server_url, {
+      cryptoProvider: this.crypto,
+      fetchImpl: this.fetchImpl,
+      wsFactory: this.wsFactory,
+      pinStorage: this.pinStorage,
+      tofuStore: this.tofuStore,
+      accessToken: payload.access_token,
+      refreshToken: payload.refresh_token,
+      deviceId: payload.device_id,
+      userId: payload.user_id,
+      sigKeypair: {
+        publicKey: b64Decode(payload.ik_sig_pub_b64),
+        privateKey: b64Decode(payload.ik_sig_priv_b64),
+      },
+      kemKeypair: {
+        publicKey: b64Decode(payload.dk_kem_pub_b64),
+        privateKey: b64Decode(payload.dk_kem_priv_b64),
+      },
+    });
+    if (payload.cek_keyring && Object.keys(payload.cek_keyring).length > 0) {
+      client.importKeyring(payload.cek_keyring);
+    }
+    return client;
+  }
+
+  createTemporaryClient(serverUrl: string): CampfirePortableClient {
+    return new CampfirePortableClient(serverUrl, {
+      cryptoProvider: this.crypto,
+      fetchImpl: this.fetchImpl,
+      wsFactory: this.wsFactory,
+      pinStorage: this.pinStorage,
+      tofuStore: this.tofuStore,
+    });
+  }
+
+  async addAndConnectAccount(
+    payload: PersistedAccountPayload,
+    client: CampfirePortableClient,
+    options: { missingHistoricalKeys?: boolean } = {},
+  ): Promise<AccountRuntimeState> {
+    const accountKey = makeAccountKey(payload.server_url, payload.username);
+    const merged: PersistedAccountPayload = {
+      ...payload,
+      access_token: client.getAccessToken(),
+      refresh_token: client.getRefreshToken(),
+      cek_keyring: client.exportKeyring(),
+    };
+    await storeUpsertAccount(accountKey, merged.server_url, merged.username, true, merged);
+    this.stopAccountTimersAndWs(accountKey);
+
+    const state: AccountRuntimeState = {
+      accountKey,
+      payload: merged,
+      enabled: true,
+      connection: "connecting",
+      lastError: null,
+      effectivePresence: this.syncGlobalPresence
+        ? this.globalPresence
+        : (merged.presence_override ?? this.globalPresence),
+      client,
+      friends: [],
+      dms: [],
+      channels: [],
+      readStates: new Map(),
+      missingHistoricalKeysNotice: Boolean(options.missingHistoricalKeys),
+    };
+    this.accounts.set(accountKey, state);
+    this.emit({ type: "accounts_changed" });
+    void this.startAccountSession(accountKey);
+    return state;
+  }
+
+  async removeAccount(accountKey: string): Promise<void> {
+    const acc = this.accounts.get(accountKey);
+    this.stopAccountTimersAndWs(accountKey);
+    if (acc) {
+      try {
+        await acc.client.logout(false);
+      } catch {
+        // best-effort logout
+      }
+    }
+    this.accounts.delete(accountKey);
+    await storeDeleteAccount(accountKey);
+    this.emit({ type: "accounts_changed" });
+  }
+
+  async setAccountEnabled(accountKey: string, enabled: boolean): Promise<void> {
+    const acc = this.accounts.get(accountKey);
+    if (!acc) return;
+    acc.enabled = enabled;
+    await storeUpsertAccount(accountKey, acc.payload.server_url, acc.payload.username, enabled, acc.payload);
+    if (enabled) {
+      void this.startAccountSession(accountKey);
+    } else {
+      this.stopAccountTimersAndWs(accountKey);
+      acc.connection = "offline";
+    }
+    this.emit({ type: "accounts_changed" });
+  }
+
+  async persistAccount(accountKey: string): Promise<void> {
+    const acc = this.accounts.get(accountKey);
+    if (!acc) return;
+    acc.payload.access_token = acc.client.getAccessToken();
+    acc.payload.refresh_token = acc.client.getRefreshToken();
+    acc.payload.cek_keyring = acc.client.exportKeyring();
+    await storeUpsertAccount(
+      accountKey,
+      acc.payload.server_url,
+      acc.payload.username,
+      acc.enabled,
+      acc.payload,
+    );
+  }
+
+  private startPingLoop(): void {
+    if (this.pingTimer !== null) window.clearInterval(this.pingTimer);
+    this.pingTimer = window.setInterval(() => {
+      for (const acc of this.accounts.values()) {
+        if (acc.connection === "connected") {
+          try {
+            acc.client.sendWsPing();
+          } catch {
+            // socket may be closing
+          }
+        }
+      }
+    }, 30_000);
+  }
+
+  private stopAccountTimersAndWs(accountKey: string): void {
+    const rt = this.reconnectTimers.get(accountKey);
+    if (rt !== undefined) {
+      window.clearTimeout(rt);
+      this.reconnectTimers.delete(accountKey);
+    }
+    const rft = this.refreshTimers.get(accountKey);
+    if (rft !== undefined) {
+      window.clearTimeout(rft);
+      this.refreshTimers.delete(accountKey);
+    }
+    const ws = this.wsMap.get(accountKey);
+    if (ws) {
+      try {
+        ws.close(1000, "disconnect");
+      } catch {
+        // ignore
+      }
+      this.wsMap.delete(accountKey);
+    }
+  }
+
+  async startAccountSession(accountKey: string): Promise<void> {
+    const acc = this.accounts.get(accountKey);
+    if (!acc || !acc.enabled || this.disposed) return;
+
+    acc.connection = this.reconnectAttempts.get(accountKey) ? "reconnecting" : "connecting";
+    this.emit({ type: "accounts_changed" });
+
+    try {
+      const exp = jwtExpMs(acc.client.getAccessToken());
+      if (!acc.client.getAccessToken() || (exp !== null && exp - Date.now() < 60_000)) {
+        if (!acc.client.getRefreshToken()) {
+          acc.connection = "auth_required";
+          acc.lastError = "Session expired — please sign in again";
+          this.emit({ type: "accounts_changed" });
+          return;
+        }
+        await acc.client.refreshSession();
+        await this.persistAccount(accountKey);
+      }
+
+      const info = await acc.client.getInfo(true);
+      acc.payload.server_name = info.community_name || acc.payload.server_name;
+      acc.payload.home_domain = info.home_domain || acc.payload.home_domain;
+      acc.payload.server_sig_fingerprint = info.server_sig_fingerprint_sha384;
+
+      await this.refreshDirectoryState(accountKey);
+      this.openWebSocket(accountKey);
+      this.scheduleProactiveRefresh(accountKey);
+    } catch (err) {
+      const msg = String(err);
+      if (msg.includes("401") || msg.toLowerCase().includes("unauthorized")) {
+        acc.connection = "auth_required";
+        acc.lastError = "Authentication rejected — re-sign in required";
+      } else {
+        acc.connection = "reconnecting";
+        acc.lastError = msg;
+        this.scheduleReconnect(accountKey);
+      }
+      this.emit({ type: "accounts_changed" });
+    }
+  }
+
+  async refreshDirectoryState(accountKey: string): Promise<void> {
+    const acc = this.accounts.get(accountKey);
+    if (!acc) return;
+    const [friends, dms, channels, readStates] = await Promise.all([
+      acc.client.listFriends().catch(() => acc.friends),
+      acc.client.listDms().catch(() => acc.dms),
+      acc.client.listChannels().catch(() => acc.channels),
+      acc.client.listReadStates().catch(() => [...acc.readStates.values()]),
+    ]);
+    acc.friends = friends;
+    acc.dms = dms;
+    acc.channels = channels;
+    acc.readStates = new Map(readStates.map((r) => [r.channel_id, r]));
+
+    // Unwrap CEK envelopes opportunistically for DMs & text channels
+    for (const dm of dms) {
+      if (!acc.client.getLatestChannelCek(dm.channel_id)) {
+        await acc.client.fetchAndUnwrapEnvelopes(dm.channel_id, 1).catch(() => 0);
+      }
+    }
+    for (const ch of channels) {
+      if (ch.type === "text" && !acc.client.getLatestChannelCek(ch.id)) {
+        await acc.client.fetchAndUnwrapEnvelopes(ch.id, 1).catch(() => 0);
+      }
+    }
+    await this.persistAccount(accountKey);
+    this.emit({ type: "accounts_changed" });
+  }
+
+  private openWebSocket(accountKey: string): void {
+    const acc = this.accounts.get(accountKey);
+    if (!acc || !acc.enabled || this.disposed) return;
+
+    const existing = this.wsMap.get(accountKey);
+    if (existing) {
+      try {
+        existing.close(1000, "replace");
+      } catch {
+        // ignore
+      }
+    }
+
+    const ws = acc.client.connectWs(
+      (event) => {
+        void this.handleWsEvent(accountKey, event);
+      },
+      {
+        onClose: () => {
+          if (this.wsMap.get(accountKey) === ws) this.wsMap.delete(accountKey);
+          if (!this.disposed && acc.enabled && acc.connection !== "auth_required") {
+            acc.connection = "reconnecting";
+            this.emit({ type: "accounts_changed" });
+            this.scheduleReconnect(accountKey);
+          }
+        },
+      },
+    );
+    this.wsMap.set(accountKey, ws);
+  }
+
+  private scheduleReconnect(accountKey: string): void {
+    if (this.disposed) return;
+    const prev = this.reconnectTimers.get(accountKey);
+    if (prev !== undefined) window.clearTimeout(prev);
+    const attempt = (this.reconnectAttempts.get(accountKey) ?? 0) + 1;
+    this.reconnectAttempts.set(accountKey, attempt);
+    const base = Math.min(30_000, 1000 * Math.pow(2, Math.min(attempt, 5)));
+    const jitter = Math.floor(Math.random() * 800);
+    const timer = window.setTimeout(() => {
+      void this.startAccountSession(accountKey);
+    }, base + jitter);
+    this.reconnectTimers.set(accountKey, timer);
+  }
+
+  private scheduleProactiveRefresh(accountKey: string): void {
+    const prev = this.refreshTimers.get(accountKey);
+    if (prev !== undefined) window.clearTimeout(prev);
+    const acc = this.accounts.get(accountKey);
+    if (!acc || !acc.enabled || this.disposed) return;
+
+    const exp = jwtExpMs(acc.client.getAccessToken());
+    const delay = exp ? Math.max(30_000, Math.min(REFRESH_INTERVAL_MS, exp - Date.now() - 90_000)) : REFRESH_INTERVAL_MS;
+    const timer = window.setTimeout(async () => {
+      try {
+        await acc.client.refreshSession();
+        await this.persistAccount(accountKey);
+        if (acc.connection === "connected") {
+          try {
+            acc.client.reauthWs();
+          } catch {
+            // reconnect handles closed sockets
+          }
+        }
+        this.scheduleProactiveRefresh(accountKey);
+      } catch {
+        this.scheduleReconnect(accountKey);
+      }
+    }, delay);
+    this.refreshTimers.set(accountKey, timer);
+  }
+
+  private async handleWsEvent(accountKey: string, frame: Record<string, any>): Promise<void> {
+    const acc = this.accounts.get(accountKey);
+    if (!acc) return;
+    const type = String(frame.type ?? "");
+    const payload = (frame.payload && typeof frame.payload === "object" ? frame.payload : frame) as Record<string, any>;
+
+    if (type === "auth_ok") {
+      this.reconnectAttempts.set(accountKey, 0);
+      acc.connection = "connected";
+      acc.lastError = null;
+      try {
+        acc.client.setPresence(acc.effectivePresence);
+      } catch {
+        // ignore
+      }
+      this.emit({ type: "accounts_changed" });
+      return;
+    }
+
+    if (type === "presence_update" || type === "user_presence") {
+      const uid = String(payload.user_id ?? "");
+      const uname = String(payload.username ?? "");
+      const nextStatus = payload.status === null ? null : String(payload.status ?? "offline");
+      let prevStatus: string | null = null;
+      for (const f of acc.friends) {
+        if (f.peer_user_id === uid || f.peer_handle.toLowerCase().startsWith(`${uname.toLowerCase()}@`) || f.peer_handle.toLowerCase() === uname.toLowerCase()) {
+          prevStatus = f.presence;
+          // Preserve unknown presence for remote federated peers
+          if (!f.peer_domain || f.peer_domain === acc.payload.home_domain) {
+            f.presence = nextStatus;
+          }
+        }
+      }
+      this.emit({ type: "presence_change", accountKey, userId: uid, username: uname, previous: prevStatus, next: nextStatus });
+      this.emit({ type: "accounts_changed" });
+      return;
+    }
+
+    if (type === "message_created" || type === "message_edited" || type === "new_message") {
+      const channelId = String(payload.channel_id ?? "");
+      if (!channelId) return;
+      try {
+        if (!acc.client.getChannelCek(channelId, Number(payload.epoch ?? 1))) {
+          await acc.client.fetchAndUnwrapEnvelopes(channelId, Number(payload.epoch ?? 1));
+        }
+        const dec = await acc.client.decryptMessagePayload(payload);
+        const envBody =
+          typeof dec.envelope.body === "string" ? dec.envelope.body : "";
+        const authorName =
+          String(payload.author_display_name ?? payload.author_username ?? "") ||
+          acc.friends.find((f) => f.peer_user_id === dec.author_id)?.display_name ||
+          (dec.author_id === acc.payload.user_id ? acc.payload.display_name : dec.author_id.slice(0, 8));
+        const cached: CachedMessage = {
+          account_key: accountKey,
+          channel_id: channelId,
+          message_id: dec.id,
+          author_id: dec.author_id,
+          author_name: authorName,
+          epoch: dec.epoch,
+          created_at: dec.created_at ?? new Date().toISOString(),
+          edited_at: dec.edited_at ?? null,
+          reply_to_id: dec.reply_to_id ?? null,
+          message_type: dec.message_type || "text",
+          body_json: JSON.stringify(dec.envelope),
+          search_text: envBody,
+          verified: dec.signature_valid,
+        };
+        await storeUpsertMessages([cached]);
+        await this.persistAccount(accountKey);
+
+        // Bump unread counters if not sent by self
+        if (dec.author_id !== acc.payload.user_id) {
+          const dm = acc.dms.find((d) => d.channel_id === channelId);
+          if (dm) dm.unread_count = (dm.unread_count || 0) + 1;
+          else {
+            const rs = acc.readStates.get(channelId);
+            if (rs) rs.unread_count = (rs.unread_count || 0) + 1;
+          }
+        }
+        this.emit({ type: "message", accountKey, channelId, message: dec, raw: payload });
+        this.emit({ type: "accounts_changed" });
+      } catch (err) {
+        if (String(err).toLowerCase().includes("tofu") || String(err).toLowerCase().includes("mismatch")) {
+          this.emit({
+            type: "key_changed",
+            accountKey,
+            userId: String(payload.author_id ?? ""),
+            oldFp: "pinned",
+            newFp: "changed",
+          });
+        }
+      }
+      return;
+    }
+
+    if (type === "message_deleted") {
+      this.emit({
+        type: "message_deleted",
+        accountKey,
+        channelId: String(payload.channel_id ?? ""),
+        messageId: String(payload.message_id ?? payload.id ?? ""),
+      });
+      return;
+    }
+
+    if (type === "friend_request" || type === "friend_updated" || type === "friendship_updated") {
+      if (type === "friend_request") {
+        this.emit({
+          type: "friend_request",
+          accountKey,
+          fromHandle: String(payload.from_handle ?? payload.username ?? "Someone"),
+        });
+      }
+      void this.refreshDirectoryState(accountKey);
+      return;
+    }
+
+    if (type === "dm_created" || type === "dm_updated" || type === "channel_created" || type === "channel_updated") {
+      void this.refreshDirectoryState(accountKey);
+      return;
+    }
+
+    if (type.startsWith("dm_call_")) {
+      this.emit({ type: "dm_call", accountKey, payload: { ...payload, event_type: type } });
+      return;
+    }
+
+    if (type === "p2p_signal" || type === "dm_p2p_signal") {
+      this.emit({ type: "p2p_signal", accountKey, payload });
+      return;
+    }
+
+    if (type === "user_avatar_updated") {
+      this.emit({
+        type: "avatar_updated",
+        accountKey,
+        userId: String(payload.user_id ?? ""),
+        sha256: payload.avatar_sha256 ? String(payload.avatar_sha256) : null,
+      });
+      return;
+    }
+
+    if (type === "custom_emoji_updated") {
+      this.emit({
+        type: "emoji_updated",
+        accountKey,
+        action: String(payload.action ?? ""),
+        shortcode: String(payload.shortcode ?? ""),
+      });
+    }
+  }
+
+  async setGlobalPresence(status: PresenceStatus, syncAll: boolean): Promise<void> {
+    this.globalPresence = status;
+    this.syncGlobalPresence = syncAll;
+    for (const acc of this.accounts.values()) {
+      if (!syncAll && acc.payload.presence_override) continue;
+      acc.effectivePresence = status;
+      if (acc.connection === "connected") {
+        try {
+          acc.client.setPresence(status);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    this.emit({ type: "accounts_changed" });
+  }
+
+  async setAccountPresenceOverride(accountKey: string, status: PresenceStatus | null): Promise<void> {
+    const acc = this.accounts.get(accountKey);
+    if (!acc) return;
+    acc.payload.presence_override = status;
+    acc.effectivePresence = status ?? this.globalPresence;
+    if (acc.connection === "connected") {
+      try {
+        acc.client.setPresence(acc.effectivePresence);
+      } catch {
+        // ignore
+      }
+    }
+    await this.persistAccount(accountKey);
+    this.emit({ type: "accounts_changed" });
+  }
+
+  async updateReadStateLocal(accountKey: string, channelId: string, unreadCount: number, muted?: boolean): Promise<void> {
+    const acc = this.accounts.get(accountKey);
+    if (!acc) return;
+    const dm = acc.dms.find((d) => d.channel_id === channelId);
+    if (dm) {
+      dm.unread_count = unreadCount;
+      if (muted !== undefined) dm.muted = muted;
+    }
+    const rs = acc.readStates.get(channelId);
+    if (rs) {
+      rs.unread_count = unreadCount;
+      if (muted !== undefined) rs.muted = muted;
+    }
+    this.emit({ type: "accounts_changed" });
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    if (this.pingTimer !== null) {
+      window.clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    for (const key of [...this.accounts.keys()]) {
+      this.stopAccountTimersAndWs(key);
+    }
+  }
+}
+
+export function serializeKeypairPayload(client: CampfirePortableClient): {
+  ik_sig_pub_b64: string;
+  ik_sig_priv_b64: string;
+  dk_kem_pub_b64: string;
+  dk_kem_priv_b64: string;
+} {
+  if (!client.sigKeypair || !client.kemKeypair) {
+    throw new Error("Client missing generated PQ keypairs");
+  }
+  return {
+    ik_sig_pub_b64: b64Encode(client.sigKeypair.publicKey),
+    ik_sig_priv_b64: b64Encode(client.sigKeypair.privateKey),
+    dk_kem_pub_b64: b64Encode(client.kemKeypair.publicKey),
+    dk_kem_priv_b64: b64Encode(client.kemKeypair.privateKey),
+  };
+}

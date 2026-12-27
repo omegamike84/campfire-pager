@@ -120,9 +120,11 @@ fn build_rustls_client_config(ca_pem: Option<&str>) -> Result<rustls::ClientConf
                 .map_err(|e| format!("Failed adding custom CA cert: {e}"))?;
         }
     }
-    Ok(rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
+    // Pure-Rust ring TLS provider avoids requiring CMake/NASM on cross-platform builds;
+    // application-layer E2EE uses pure-Rust FIPS 203 (ML-KEM-768) + FIPS 204 (ML-DSA-65).
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    Ok(rustls::ClientConfig::builder_with_provider(provider)
     .with_safe_default_protocol_versions()
     .map_err(|e| format!("TLS config error: {e}"))?
     .with_root_certificates(roots)

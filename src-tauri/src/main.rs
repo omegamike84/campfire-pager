@@ -2,8 +2,11 @@
 
 mod net;
 mod pqc;
+mod store;
 
 use net::NetState;
+use store::StoreState;
+use tauri::Manager;
 
 #[tauri::command]
 fn get_process_rss_kb() -> u64 {
@@ -33,9 +36,21 @@ fn report_smoke_check(app: tauri::AppHandle, json_report: String) {
 }
 
 fn main() {
+    // Pure-Rust ring TLS provider avoids requiring CMake/NASM on cross-platform builds;
+    // application-layer E2EE uses pure-Rust FIPS 203 (ML-KEM-768) + FIPS 204 (ML-DSA-65).
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
         .manage(NetState::default())
+        .manage(StoreState::default())
+        .setup(|app| {
+            let store_state = app.state::<StoreState>();
+            if let Err(err) = store::init_store_for_app(app.handle(), &store_state) {
+                eprintln!("Campfire Pager store init error: {err}");
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             get_process_rss_kb,
             report_smoke_check,
@@ -80,6 +95,28 @@ fn main() {
             net::net_ws_connect,
             net::net_ws_send,
             net::net_ws_close,
+            // Encrypted Keystore & Local SQLite Cache
+            store::store_status,
+            store::store_setup_passphrase,
+            store::store_unlock_passphrase,
+            store::store_switch_to_passphrase,
+            store::store_switch_to_os_keyring,
+            store::store_lock,
+            store::store_upsert_account,
+            store::store_list_accounts,
+            store::store_delete_account,
+            store::store_get_pin,
+            store::store_set_pin,
+            store::store_list_pins,
+            store::store_upsert_meta_contact,
+            store::store_list_meta_contacts,
+            store::store_delete_meta_contact,
+            store::store_get_preference,
+            store::store_set_preference,
+            store::store_upsert_messages,
+            store::store_list_messages,
+            store::store_delete_cached_message,
+            store::store_search_messages,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Campfire Pager");
