@@ -35,9 +35,11 @@ import { P2pTransferManager, type TransferProgress } from "./services/p2pTransfe
 import { playCue } from "./services/sounds";
 import {
   DEFAULT_PREFERENCES,
+  type AttachmentMeta,
   type CachedMessage,
   type ConversationRef,
   type KeystoreStatus,
+  type MessageBodyData,
   type MetaContact,
   type PagerPreferences,
   type SearchHit,
@@ -86,6 +88,9 @@ export function App() {
   const [openConvs, setOpenConvs] = useState<ConversationRef[]>([]);
   const [activeConvKey, setActiveConvKey] = useState<string | null>(null);
   const [messagesByConv, setMessagesByConv] = useState<Map<string, CachedMessage[]>>(new Map());
+  const [lastReadByConv, setLastReadByConv] = useState<Map<string, string | null>>(new Map());
+  const [attachmentPreviews, setAttachmentPreviews] = useState<Map<string, string>>(new Map());
+  const [dismissedHistKeys, setDismissedHistKeys] = useState<Set<string>>(new Set());
   const [emojisByAccount, setEmojisByAccount] = useState<Map<string, Map<string, string>>>(new Map());
   const [toast, setToast] = useState<string | null>(null);
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; items: ContextMenuItem[] } | null>(null);
@@ -151,6 +156,13 @@ export function App() {
         if (!alive) return;
         setPrefs(loadedPrefs);
         setKeystore(st);
+        if (loadedPrefs.start_minimized) {
+          void invoke<boolean>("tray_hide_main").then((hidden) => {
+            if (!hidden) {
+              void import("@tauri-apps/api/window").then((m) => m.getCurrentWindow().minimize()).catch(() => {});
+            }
+          }).catch(() => {});
+        }
       } catch (err) {
         if (!alive) return;
         flashToast(`Keystore init error: ${String(err)}`);
@@ -175,6 +187,31 @@ export function App() {
       return next;
     });
     void emit("popout-message-update", { accountKey, channelId }).catch(() => {});
+
+    const acc = manager.getAccount(accountKey);
+    if (acc) {
+      for (const m of cached) {
+        try {
+          const parsed = JSON.parse(m.body_json) as Partial<MessageBodyData>;
+          const atts: AttachmentMeta[] = Array.isArray(parsed.attachments) ? parsed.attachments : [];
+          for (const att of atts) {
+            if (!att.preview_attachment_id) continue;
+            if (attachmentCache.getPreviewUrl(att.attachment_id)) continue;
+            void attachmentCache.fetchPreview(acc, channelId, att).then((url) => {
+              if (!url) return;
+              setAttachmentPreviews((prev) => {
+                if (prev.get(att.attachment_id) === url) return prev;
+                const next = new Map(prev);
+                next.set(att.attachment_id, url);
+                return next;
+              });
+            });
+          }
+        } catch {
+          // ignore non-JSON body
+        }
+      }
+    }
   };
 
   const syncRemoteHistory = async (accountKey: string, channelId: string) => {
@@ -215,6 +252,12 @@ export function App() {
         next.set(accountKey, map);
         return next;
       });
+      void emit("popout-meta", {
+        accountKey,
+        selfUserId: acc.payload.user_id,
+        serverName: acc.payload.server_name,
+        customEmojis: Object.fromEntries(map.entries()),
+      }).catch(() => {});
     } catch {
       // keep cached history visible offline
     }
@@ -360,13 +403,28 @@ export function App() {
     void listen<{ accountKey: string; channelId: string }>("popout-hello", (ev) => {
       const acc = manager.getAccount(ev.payload.accountKey);
       if (acc) {
+        const emojiMap = emojiCache.getServerMap(ev.payload.accountKey);
         void emit("popout-meta", {
           accountKey: ev.payload.accountKey,
           selfUserId: acc.payload.user_id,
           serverName: acc.payload.server_name,
+          customEmojis: Object.fromEntries(emojiMap.entries()),
         });
       }
     }).then((fn) => unsubs.push(fn));
+
+    void listen<{ accountKey: string; channelId: string; video: boolean; title: string }>(
+      "popout-start-call",
+      (ev) => {
+        const acc = manager.getAccount(ev.payload.accountKey);
+        if (!acc) return;
+        const dm = acc.dms.find((d) => d.channel_id === ev.payload.channelId);
+        if (dm) {
+          void invoke("tray_show_main").catch(() => {});
+          void startCall(ev.payload.accountKey, dm.dm_id, ev.payload.video, ev.payload.title);
+        }
+      },
+    ).then((fn) => unsubs.push(fn));
 
     void listen<{ accountKey: string; channelId: string; body: string; replyToId: string | null }>(
       "popout-send-message",
@@ -421,10 +479,24 @@ export function App() {
       return;
     }
     const key = `${conv.accountKey}::${conv.channelId}`;
+    const acc = manager.getAccount(conv.accountKey);
+    if (acc) {
+      const rs = acc.readStates.get(conv.channelId);
+      const dm = acc.dms.find((d) => d.channel_id === conv.channelId);
+      if (rs && rs.unread_count > 0 && rs.last_read_message_id) {
+        setLastReadByConv((prev) => new Map(prev).set(key, rs.last_read_message_id));
+      } else if (dm && dm.unread_count === 0) {
+        setLastReadByConv((prev) => {
+          if (!prev.has(key)) return prev;
+          const next = new Map(prev);
+          next.delete(key);
+          return next;
+        });
+      }
+    }
     setOpenConvs((prev) => (prev.some((c) => `${c.accountKey}::${c.channelId}` === key) ? prev : [...prev, conv]));
     setActiveConvKey(key);
     void syncRemoteHistory(conv.accountKey, conv.channelId);
-    const acc = manager.getAccount(conv.accountKey);
     if (acc) {
       void acc.client.markChannelRead(conv.channelId).catch(() => {});
       void manager.updateReadStateLocal(conv.accountKey, conv.channelId, 0);
@@ -451,7 +523,11 @@ export function App() {
     if (!acc) return;
     try {
       const state = await acc.client.ringDmCall(dmId, video ? "video" : "audio");
-      await callManager.joinCall(acc, dmId, state.call_id, title, video);
+      await callManager.joinCall(acc, dmId, state.call_id, title, video, {
+        input: prefsRef.current.input_device,
+        output: prefsRef.current.output_device,
+        video: prefsRef.current.video_device,
+      });
     } catch (err) {
       flashToast(`Call failed: ${String(err)}`);
     }
@@ -616,12 +692,49 @@ export function App() {
             if (file) void handleFileChosen(file);
           }}
         />
+        {accounts
+          .filter((a) => a.missingHistoricalKeysNotice && !dismissedHistKeys.has(a.accountKey))
+          .map((a) => (
+            <div class="alert alert-warning row-between" style={{ margin: "6px 10px 0" }} key={`hist-${a.accountKey}`}>
+              <span>
+                <strong>{a.payload.server_name}:</strong> Older messages need an existing logged-in device to share historical epoch keys.
+              </span>
+              <button
+                class="icon-btn"
+                onClick={() => setDismissedHistKeys((prev) => new Set(prev).add(a.accountKey))}
+              >
+                ×
+              </button>
+            </div>
+          ))}
         {activeCall && (
           <CallOverlay
             call={activeCall}
             onToggleMic={() => void callManager.toggleMic()}
             onToggleCam={() => void callManager.toggleCamera()}
             onEndCall={() => void callManager.leaveCall(manager.getAccount(activeCall.accountKey))}
+            onSwitchDevice={(kind, deviceId, label) => {
+              void callManager.switchDevice(kind, deviceId).catch((err) => flashToast(String(err)));
+              if (kind === "audioinput") updatePrefs({ input_device: label });
+              if (kind === "audiooutput") updatePrefs({ output_device: label });
+              if (kind === "videoinput") updatePrefs({ video_device: label });
+            }}
+            onPopOut={() => {
+              const acc = manager.getAccount(activeCall.accountKey);
+              const dm = acc?.dms.find((d) => d.dm_id === activeCall.dmId);
+              if (dm) {
+                openConversation(
+                  {
+                    accountKey: activeCall.accountKey,
+                    channelId: dm.channel_id,
+                    kind: dm.is_group ? "group_dm" : "dm",
+                    title: activeCall.title,
+                    serverName: acc?.payload.server_name ?? "",
+                  },
+                  true,
+                );
+              }
+            }}
           />
         )}
         {openConvs.length > 0 && (
@@ -656,6 +769,8 @@ export function App() {
             messages={messagesByConv.get(`${activeConv.accountKey}::${activeConv.channelId}`) ?? []}
             selfUserId={activeAcc.payload.user_id}
             customEmojis={emojisByAccount.get(activeConv.accountKey) ?? new Map()}
+            attachmentPreviews={attachmentPreviews}
+            lastReadMessageId={lastReadByConv.get(`${activeConv.accountKey}::${activeConv.channelId}`) ?? null}
             metaContact={activeMeta}
             onSendMessage={(body, replyToId) => sendMessage(activeConv.accountKey, activeConv.channelId, body, replyToId)}
             onEditMessage={(mid, body) => editMessage(activeConv.accountKey, activeConv.channelId, mid, body)}
@@ -732,6 +847,7 @@ export function App() {
           onKeystoreChange={setKeystore}
           onRemoveAccount={(ak) => void manager.removeAccount(ak)}
           onToggleAccount={(ak, en) => void manager.setAccountEnabled(ak, en)}
+          onAccountPresenceOverride={(ak, st) => void manager.setAccountPresenceOverride(ak, st)}
           onLockNow={() => {
             void storeLock().then((st) => {
               manager.dispose();
@@ -825,7 +941,11 @@ export function App() {
                   void (async () => {
                     try {
                       await acc.client.acceptDmCall(cur.dmId, cur.callId);
-                      await callManager.joinCall(acc, cur.dmId, cur.callId, cur.callerName, cur.isVideo);
+                      await callManager.joinCall(acc, cur.dmId, cur.callId, cur.callerName, cur.isVideo, {
+                        input: prefsRef.current.input_device,
+                        output: prefsRef.current.output_device,
+                        video: prefsRef.current.video_device,
+                      });
                     } catch (err) {
                       flashToast(`Failed joining call: ${String(err)}`);
                     }

@@ -1,4 +1,5 @@
 import { useEffect, useState } from "preact/hooks";
+import type { PresenceStatus } from "@campfire/sdk/browser";
 import { storeSwitchToOsKeyring, storeSwitchToPassphrase } from "../sdk/storeClient";
 import type { AccountRuntimeState } from "../services/accountManager";
 import type { KeystoreStatus, PagerPreferences } from "../types";
@@ -13,6 +14,7 @@ interface Props {
   onKeystoreChange: (status: KeystoreStatus) => void;
   onRemoveAccount: (accountKey: string) => void;
   onToggleAccount: (accountKey: string, enabled: boolean) => void;
+  onAccountPresenceOverride: (accountKey: string, status: PresenceStatus | null) => void;
   onLockNow: () => void;
   onClose: () => void;
 }
@@ -278,6 +280,23 @@ export function PreferencesModal(props: Props) {
                         <div class="small muted">{acc.payload.server_url} · {acc.connection}</div>
                       </div>
                       <div class="row-start">
+                        <select
+                          class="presence-select"
+                          aria-label={`Presence override for ${acc.payload.username}`}
+                          value={acc.payload.presence_override ?? "global"}
+                          onChange={(e) => {
+                            const val = (e.target as HTMLSelectElement).value;
+                            props.onAccountPresenceOverride(
+                              acc.accountKey,
+                              val === "global" ? null : (val as PresenceStatus),
+                            );
+                          }}
+                        >
+                          <option value="global">Follow Global</option>
+                          <option value="online">Online</option>
+                          <option value="idle">Idle</option>
+                          <option value="dnd">DND</option>
+                        </select>
                         <button class="btn" onClick={() => props.onToggleAccount(acc.accountKey, !acc.enabled)}>
                           {acc.enabled ? "Disable" : "Enable"}
                         </button>

@@ -120,3 +120,35 @@ pub fn tray_set_unread_badge(app: AppHandle, count: u32) {
 pub fn tray_show_main(app: AppHandle) {
     show_main_window(&app);
 }
+
+#[tauri::command]
+pub fn tray_hide_main(app: AppHandle, state: State<'_, TrayState>) -> bool {
+    if state.available.load(Ordering::Relaxed) {
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.hide();
+            return true;
+        }
+    }
+    false
+}
+
+#[tauri::command]
+pub fn is_screen_locked() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(session_id) = std::env::var("XDG_SESSION_ID") {
+            if !session_id.trim().is_empty() {
+                if let Ok(output) = std::process::Command::new("loginctl")
+                    .args(["show-session", session_id.trim(), "-p", "LockedHint", "--value"])
+                    .output()
+                {
+                    if output.status.success() {
+                        let txt = String::from_utf8_lossy(&output.stdout);
+                        return txt.trim().eq_ignore_ascii_case("yes");
+                    }
+                }
+            }
+        }
+    }
+    false
+}

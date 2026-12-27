@@ -14,6 +14,7 @@ export function PopoutApp() {
   const [messages, setMessages] = useState<CachedMessage[]>([]);
   const [selfUserId, setSelfUserId] = useState("");
   const [serverName, setServerName] = useState(accountKey.split("|")[0] ?? "");
+  const [customEmojis, setCustomEmojis] = useState<Map<string, string>>(new Map());
 
   useEffect(() => {
     void storeLoadPreferences().then((p) => {
@@ -41,12 +42,20 @@ export function PopoutApp() {
       }
     }).then((fn) => (unsubMsg = fn));
 
-    void listen<{ accountKey: string; selfUserId: string; serverName: string }>(
+    void listen<{
+      accountKey: string;
+      selfUserId: string;
+      serverName: string;
+      customEmojis?: Record<string, string>;
+    }>(
       "popout-meta",
       (ev) => {
         if (ev.payload.accountKey === accountKey) {
           setSelfUserId(ev.payload.selfUserId);
           setServerName(ev.payload.serverName);
+          if (ev.payload.customEmojis) {
+            setCustomEmojis(new Map(Object.entries(ev.payload.customEmojis)));
+          }
         }
       },
     ).then((fn) => (unsubMeta = fn));
@@ -71,7 +80,7 @@ export function PopoutApp() {
         conversation={conv}
         messages={messages}
         selfUserId={selfUserId}
-        customEmojis={new Map()}
+        customEmojis={customEmojis}
         isPopout
         onSendMessage={async (body, replyToId) => {
           await emit("popout-send-message", { accountKey, channelId, body, replyToId: replyToId ?? null });

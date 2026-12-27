@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import {
   isPermissionGranted,
   requestPermission,
@@ -28,14 +29,17 @@ export async function maybeNotify(
     }
     if (!granted) return;
 
-    const preview = prefs.hide_notification_previews
+    const screenLocked = await invoke<boolean>("is_screen_locked").catch(() => false);
+    const hidePreviews = prefs.hide_notification_previews || screenLocked;
+
+    const preview = hidePreviews
       ? kind === "call"
         ? "Incoming call"
         : "New encrypted message"
       : body.slice(0, 120);
 
     sendNotification({
-      title: prefs.hide_notification_previews ? "Campfire Pager" : title,
+      title: hidePreviews ? "Campfire Pager" : title,
       body: preview,
     });
   } catch {

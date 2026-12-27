@@ -31,6 +31,12 @@ export interface ActiveCallState {
   participants: CallParticipantTile[];
 }
 
+export interface PreferredMediaDevices {
+  input?: string;
+  output?: string;
+  video?: string;
+}
+
 export class CallManager {
   private room: Room | null = null;
   private worker: Worker | null = null;
@@ -85,6 +91,7 @@ export class CallManager {
     callId: string,
     title: string,
     isVideo: boolean,
+    preferredDevices?: PreferredMediaDevices,
   ): Promise<void> {
     await this.leaveCall(acc);
 
@@ -142,6 +149,19 @@ export class CallManager {
 
     await room.connect(connectUrl, joined.token);
     await room.setE2EEEnabled(true);
+    if (preferredDevices && navigator.mediaDevices?.enumerateDevices) {
+      const devices = await navigator.mediaDevices.enumerateDevices().catch(() => []);
+      const applyByLabel = async (kind: MediaDeviceKind, label?: string) => {
+        if (!label || label === "Default") return;
+        const match = devices.find((d) => d.kind === kind && d.label === label);
+        if (match?.deviceId) {
+          await room.switchActiveDevice(kind, match.deviceId).catch(() => {});
+        }
+      };
+      await applyByLabel("audioinput", preferredDevices.input);
+      await applyByLabel("audiooutput", preferredDevices.output);
+      await applyByLabel("videoinput", preferredDevices.video);
+    }
     await room.localParticipant.setMicrophoneEnabled(true);
     if (isVideo) {
       await room.localParticipant.setCameraEnabled(true);
@@ -159,6 +179,11 @@ export class CallManager {
       participants: [],
     };
     this.syncParticipants();
+  }
+
+  async switchDevice(kind: "audioinput" | "audiooutput" | "videoinput", deviceId: string): Promise<void> {
+    if (!this.room || !deviceId) return;
+    await this.room.switchActiveDevice(kind, deviceId);
   }
 
   async toggleMic(): Promise<void> {

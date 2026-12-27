@@ -1,4 +1,4 @@
-import type { CampfirePortableClient, CustomEmoji } from "@campfire/sdk/browser";
+import { b64Encode, type CampfirePortableClient, type CustomEmoji } from "@campfire/sdk/browser";
 
 export interface UnicodeEmojiItem {
   char: string;
@@ -121,9 +121,8 @@ export class EmojiCache {
             copy[11] === 0x50;
           if (!isPng && !isWebp) continue;
           const mime = isPng ? "image/png" : "image/webp";
-          const url = URL.createObjectURL(new Blob([copy], { type: mime }));
+          const url = `data:${mime};base64,${b64Encode(copy)}`;
           if (existing) {
-            URL.revokeObjectURL(existing.url);
             this.totalBytes -= existing.bytes;
           }
           inner.set(sc, { shortcode: sc, url, bytes: copy.byteLength, emojiId: em.id });
@@ -155,11 +154,6 @@ export class EmojiCache {
   }
 
   dispose(): void {
-    for (const inner of this.byServer.values()) {
-      for (const item of inner.values()) {
-        URL.revokeObjectURL(item.url);
-      }
-    }
     this.byServer.clear();
     this.totalBytes = 0;
   }

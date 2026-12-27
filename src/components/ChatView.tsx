@@ -14,6 +14,7 @@ interface Props {
   customEmojis: Map<string, string>;
   metaContact?: MetaContact;
   attachmentPreviews?: Map<string, string>;
+  lastReadMessageId?: string | null;
   isPopout?: boolean;
   onSendMessage: (body: string, replyToId?: string | null) => Promise<void>;
   onEditMessage: (messageId: string, body: string) => Promise<void>;
@@ -268,12 +269,17 @@ export function ChatView(props: Props) {
             <p class="muted small">No messages yet. Say hi — messages are encrypted end-to-end with Hybrid PQ keys.</p>
           </div>
         )}
-        {visibleMessages.slice.map((m) => {
+        {visibleMessages.slice.map((m, idx) => {
           const parsed = parseBody(m.body_json);
           const isSelf = m.author_id === props.selfUserId;
           const replied = m.reply_to_id ? msgById.get(m.reply_to_id) : undefined;
+          const showUnreadAfter =
+            Boolean(props.lastReadMessageId) &&
+            m.message_id === props.lastReadMessageId &&
+            idx < visibleMessages.slice.length - 1;
           return (
-            <div class="msg-row" key={m.message_id}>
+            <div key={m.message_id}>
+            <div class="msg-row">
               {replied && (
                 <div class="msg-reply-ref">
                   ↩ {replied.author_name}: {replied.search_text.slice(0, 72)}
@@ -324,6 +330,8 @@ export function ChatView(props: Props) {
                   </>
                 )}
               </div>
+            </div>
+            {showUnreadAfter && <div class="unread-divider">New Messages</div>}
             </div>
           );
         })}

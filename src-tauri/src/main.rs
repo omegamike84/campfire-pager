@@ -73,6 +73,14 @@ fn main() {
                     api.prevent_close();
                     let _ = window.hide();
                 }
+            } else if matches!(event, WindowEvent::Resized(_) | WindowEvent::Focused(false)) {
+                let tray_state = window.app_handle().state::<TrayState>();
+                if tray_state.available.load(Ordering::Relaxed)
+                    && tray_state.minimize_to_tray.load(Ordering::Relaxed)
+                    && window.is_minimized().unwrap_or(false)
+                {
+                    let _ = window.hide();
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -146,6 +154,8 @@ fn main() {
             tray::tray_set_behavior,
             tray::tray_set_unread_badge,
             tray::tray_show_main,
+            tray::tray_hide_main,
+            tray::is_screen_locked,
             // Pop-Out Windows
             windows::open_popout_window,
             // LAN LiveKit WSS Loopback Proxy
