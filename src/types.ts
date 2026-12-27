@@ -13,8 +13,10 @@ export interface PagerPreferences {
   ui_scale: number;
   minimize_to_tray: boolean;
   close_to_tray: boolean;
+  launch_at_startup: boolean;
   start_minimized: boolean;
   double_click_action: DoubleClickAction;
+  history_sync_limit: number;
   collapse_offline_group: boolean;
   notifications_enabled: boolean;
   hide_notification_previews: boolean;
@@ -43,8 +45,10 @@ export const DEFAULT_PREFERENCES: PagerPreferences = {
   ui_scale: 1.15,
   minimize_to_tray: true,
   close_to_tray: true,
+  launch_at_startup: false,
   start_minimized: false,
   double_click_action: "open_tab",
+  history_sync_limit: 50,
   collapse_offline_group: false,
   notifications_enabled: true,
   hide_notification_previews: false,
@@ -123,6 +127,15 @@ export interface CachedMessage {
   body_json: string;
   search_text: string;
   verified: boolean;
+}
+
+export interface HistoryPageMeta {
+  hasMore: boolean;
+  nextBeforeId: string | null;
+  nextBeforeCreatedAt: string | null;
+  skippedCount: number;
+  missingEpochs: number[];
+  loadingOlder: boolean;
 }
 
 export interface SearchHit {

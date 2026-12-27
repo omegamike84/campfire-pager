@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { storeSearchMessages } from "../sdk/storeClient";
 import { parseChatMessage, wrapSelection, type FormatNode } from "../utils/chatFormat";
 import { formatByteSize } from "../utils/filename";
-import type { AttachmentMeta, CachedMessage, ConversationRef, MessageBodyData, MetaContact, SearchHit } from "../types";
+import type { AttachmentMeta, CachedMessage, ConversationRef, HistoryPageMeta, MessageBodyData, MetaContact, SearchHit } from "../types";
 import { EmojiPicker } from "./EmojiPicker";
 import {
   IconClose,
@@ -72,7 +72,9 @@ interface Props {
   metaContact?: MetaContact;
   attachmentPreviews?: Map<string, string>;
   lastReadMessageId?: string | null;
+  historyMeta?: HistoryPageMeta;
   isPopout?: boolean;
+  onLoadOlderRemote?: () => Promise<void>;
   onSendMessage: (body: string, replyToId?: string | null) => Promise<void>;
   onEditMessage: (messageId: string, body: string) => Promise<void>;
   onDeleteMessage: (messageId: string) => Promise<void>;
@@ -170,14 +172,14 @@ export function ChatView(props: Props) {
     }
   }, [props.messages.length]);
 
-  // Preserve viewport position when paging earlier messages into the 50-row window.
+  // Preserve viewport position when paging earlier messages (local cache or remote server).
   useEffect(() => {
     if (prevScrollHeightRef.current !== null && feedRef.current) {
       const delta = feedRef.current.scrollHeight - prevScrollHeightRef.current;
       if (delta > 0) feedRef.current.scrollTop += delta;
       prevScrollHeightRef.current = null;
     }
-  }, [windowEnd]);
+  }, [windowEnd, props.messages.length]);
 
   useEffect(() => {
     return () => {
@@ -373,11 +375,38 @@ export function ChatView(props: Props) {
       )}
 
       <div class="feed-viewport" ref={feedRef} onScroll={handleFeedScroll}>
-        {visibleMessages.start > 0 && (
+        {visibleMessages.start > 0 ? (
           <div class="feed-pager">
             <button class="btn" onClick={loadEarlier}>
               Load earlier ({visibleMessages.start} older cached)
             </button>
+          </div>
+        ) : (
+          props.historyMeta?.hasMore && props.onLoadOlderRemote && (
+            <div class="feed-pager">
+              <button
+                class="btn"
+                disabled={props.historyMeta.loadingOlder}
+                onClick={() => {
+                  if (feedRef.current) {
+                    prevScrollHeightRef.current = feedRef.current.scrollHeight;
+                  }
+                  isAtBottomRef.current = false;
+                  void props.onLoadOlderRemote?.();
+                }}
+              >
+                {props.historyMeta.loadingOlder ? "Loading older messages…" : "Load older messages"}
+              </button>
+            </div>
+          )
+        )}
+        {(props.historyMeta?.skippedCount ?? 0) > 0 && (
+          <div class="history-notice small" role="status">
+            {props.historyMeta!.skippedCount} earlier message
+            {props.historyMeta!.skippedCount === 1 ? "" : "s"} could not be decrypted on this device
+            {props.historyMeta!.missingEpochs.length > 0
+              ? ` (missing key epoch${props.historyMeta!.missingEpochs.length === 1 ? "" : "s"} ${props.historyMeta!.missingEpochs.join(", ")} — sent before this device was linked).`
+              : "."}
           </div>
         )}
         {visibleMessages.slice.length === 0 && (
@@ -529,7 +558,7 @@ export function ChatView(props: Props) {
           <textarea
             ref={inputRef}
             class="composer-input"
-            rows={1}
+            rows={2}
             value={draft}
             onInput={(e) => setDraft((e.target as HTMLTextAreaElement).value)}
             onKeyDown={handleKeyDown}

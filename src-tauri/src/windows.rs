@@ -22,14 +22,14 @@ pub fn set_main_window_layout_mode(
         .unwrap_or((980.0, 680.0));
 
     if compact {
-        if current.0 > 440.0 {
+        if current.0 > 520.0 {
             if let Ok(mut saved) = state.last_full_size.lock() {
                 *saved = Some(current);
             }
         }
-        let target_h = current.1.clamp(520.0, 900.0);
-        let _ = window.set_min_size(Some(LogicalSize::new(280.0, 440.0)));
-        let _ = window.set_size(LogicalSize::new(340.0, target_h));
+        let target_h = current.1.clamp(560.0, 900.0);
+        let _ = window.set_min_size(Some(LogicalSize::new(360.0, 480.0)));
+        let _ = window.set_size(LogicalSize::new(440.0, target_h));
     } else {
         let saved = state.last_full_size.lock().ok().and_then(|g| *g);
         let _ = window.set_min_size(Some(LogicalSize::new(680.0, 480.0)));

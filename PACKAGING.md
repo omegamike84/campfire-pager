@@ -1,6 +1,16 @@
 # Campfire Pager — Cross-Platform Build & Packaging Guide
 
-Because `campfire-pager` implements Campfire's Hybrid PQ cryptography in **pure Rust** (`fips203`/`fips204`) and uses a zero-Node-sidecar Tauri v2 architecture, end users never need Node.js, Python, `liboqs`, or OpenSSL 3.5+ installed.
+Because `campfire-pager` implements Campfire's Hybrid PQ cryptography in **pure Rust** (`fips203`/`fips204`), uses pure-Rust TLS (`rustls` + `ring`) and bundled SQLite (`rusqlite/bundled`), and ships as a zero-Node-sidecar Tauri v2 desktop binary, end users never need Node.js, Python, `liboqs`, or OpenSSL 3.5+ installed.
+
+## Workspace Layout Prerequisite (All Platforms)
+
+`campfire-pager` links `@campfire/sdk` from a sibling checkout (`"file:../campfire-sdk/ts"` in `package.json`). Ensure `campfire-sdk` is cloned next to `campfire-pager` before running `npm install`:
+
+```text
+parent-dir/
+├── campfire-sdk/
+└── campfire-pager/
+```
 
 ## 1. Arch Linux (`PKGBUILD`)
 

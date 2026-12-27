@@ -1,7 +1,7 @@
 import { emit, listen } from "@tauri-apps/api/event";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { storeListMessages, storeLoadPreferences } from "../sdk/storeClient";
-import type { CachedMessage, ConversationRef, PagerPreferences } from "../types";
+import type { CachedMessage, ConversationRef, HistoryPageMeta, PagerPreferences } from "../types";
 import { applyThemeToDocument } from "../utils/modal";
 import { ChatView } from "./ChatView";
 
@@ -17,6 +17,7 @@ export function PopoutApp() {
   const [serverName, setServerName] = useState(accountKey.split("|")[0] ?? "");
   const [customEmojis, setCustomEmojis] = useState<Map<string, string>>(new Map());
   const [attachmentPreviews, setAttachmentPreviews] = useState<Map<string, string>>(new Map());
+  const [historyMeta, setHistoryMeta] = useState<HistoryPageMeta | undefined>(undefined);
   const themeModeRef = useRef<PagerPreferences["theme_mode"]>("system");
   const uiScaleRef = useRef<number>(1.15);
   const pendingActionsRef = useRef<
@@ -137,6 +138,14 @@ export function PopoutApp() {
       },
     ).then((fn) => unsubs.push(fn));
 
+    void listen<{ accountKey: string; channelId: string; meta: HistoryPageMeta }>(
+      "popout-history-meta",
+      (ev) => {
+        if (ev.payload.accountKey !== accountKey || ev.payload.channelId !== channelId) return;
+        setHistoryMeta(ev.payload.meta);
+      },
+    ).then((fn) => unsubs.push(fn));
+
     void listen<{ requestId: string; ok: boolean; error?: string }>(
       "popout-action-result",
       (ev) => {
@@ -179,7 +188,11 @@ export function PopoutApp() {
         selfUserId={selfUserId}
         customEmojis={customEmojis}
         attachmentPreviews={attachmentPreviews}
+        historyMeta={historyMeta}
         isPopout
+        onLoadOlderRemote={async () => {
+          await emit("popout-load-older", { accountKey, channelId });
+        }}
         onSendMessage={(body, replyToId) =>
           dispatchPopoutAction("popout-send-message", { accountKey, channelId, body, replyToId: replyToId ?? null })
         }

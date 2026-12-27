@@ -147,9 +147,9 @@ button, input, select, textarea {
 
 /* ---------- Sidebar (Two-Tone Rail) ---------- */
 .sidebar {
-  width: 268px;
-  min-width: 224px;
-  max-width: 340px;
+  width: 304px;
+  min-width: 260px;
+  max-width: 400px;
   height: 100%;
   flex-shrink: 0;
   display: flex;
@@ -425,6 +425,15 @@ button, input, select, textarea {
 .meta-route-row { margin-top: 3px; }
 .feed-pager { text-align: center; margin-bottom: 8px; }
 .feed-pager-bottom { margin-top: 8px; margin-bottom: 0; }
+.history-notice {
+  margin: 4px 0 10px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--warning-soft);
+  border: 1px solid var(--warning);
+  color: var(--text-primary);
+  text-align: center;
+}
 .alert-banner { margin: 6px 10px 0; }
 .alert-spacer { margin-bottom: 6px; }
 
@@ -813,15 +822,15 @@ button, input, select, textarea {
 
 .composer-row {
   display: flex;
-  align-items: flex-end;
+  align-items: center;
   gap: 8px;
 }
 
 .composer-input {
   flex: 1;
   resize: none;
-  min-height: 38px;
-  max-height: 130px;
+  min-height: calc(2.9em + 16px);
+  max-height: 150px;
   padding: 8px 10px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-subtle);
@@ -946,6 +955,7 @@ button, input, select, textarea {
   padding: 20px;
   width: 100%;
   max-height: 92vh;
+  overflow-x: hidden;
   overflow-y: auto;
 }
 
@@ -972,14 +982,20 @@ button, input, select, textarea {
   font-weight: 600;
 }
 
-.stack { display: flex; flex-direction: column; gap: 10px; }
-.field { display: flex; flex-direction: column; gap: 4px; font-size: 0.84rem; }
+.stack { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.field { display: flex; flex-direction: column; gap: 4px; font-size: 0.84rem; min-width: 0; }
 .field input, .field textarea, .field select {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   padding: 7px 10px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-subtle);
   background: var(--bg-input);
   outline: none;
+}
+.field select {
+  text-overflow: ellipsis;
 }
 .field input:focus, .field textarea:focus, .field select:focus {
   border-color: var(--accent);
@@ -1244,7 +1260,7 @@ button, input, select, textarea {
 
 .prefs-grid {
   display: grid;
-  grid-template-columns: 150px 1fr;
+  grid-template-columns: 150px minmax(0, 1fr);
   gap: 14px;
   min-height: 320px;
 }
@@ -1360,45 +1376,67 @@ button, input, select, textarea {
 }
 
 @media (max-width: 560px) {
+  .modal-backdrop {
+    padding: 10px;
+  }
   .modal-card,
   .modal-lg {
-    width: calc(100vw - 16px);
-    max-width: calc(100vw - 16px);
-    max-height: calc(100vh - 16px);
+    width: 100%;
+    max-width: 100%;
+    max-height: calc(100vh - 20px);
     padding: 14px;
+    overflow-x: hidden;
   }
   .prefs-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
     min-height: 0;
   }
   .prefs-nav {
     flex-direction: row;
     flex-wrap: wrap;
+    gap: 4px;
     border-right: none;
     border-bottom: 1px solid var(--border-subtle);
     padding-right: 0;
     padding-bottom: 8px;
   }
+  .prefs-nav button {
+    padding: 5px 8px;
+    font-size: 0.8rem;
+  }
+}
+
+.app-shell.compact-mode .modal-backdrop {
+  padding: 10px;
 }
 
 .app-shell.compact-mode .modal-card,
 .app-shell.compact-mode .modal-lg {
-  width: calc(100vw - 16px);
-  max-width: calc(100vw - 16px);
-  max-height: calc(100vh - 16px);
+  width: 100%;
+  max-width: 100%;
+  max-height: calc(100vh - 20px);
   padding: 14px;
+  overflow-x: hidden;
 }
 
 .app-shell.compact-mode .prefs-grid {
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
   min-height: 0;
 }
 
 .app-shell.compact-mode .prefs-nav {
   flex-direction: row;
   flex-wrap: wrap;
+  gap: 4px;
   border-right: none;
   border-bottom: 1px solid var(--border-subtle);
   padding-right: 0;
   padding-bottom: 8px;
+}
+
+.app-shell.compact-mode .prefs-nav button {
+  padding: 5px 8px;
+  font-size: 0.8rem;
 }

@@ -49,6 +49,7 @@ export interface AccountRuntimeState {
 
 export type ManagerEvent =
   | { type: "accounts_changed" }
+  | { type: "session_ready"; accountKey: string; isReconnect: boolean }
   | { type: "cek_updated"; accountKey: string; channelId: string }
   | { type: "message"; accountKey: string; channelId: string; message: DecryptedMessage; cached: CachedMessage; raw: Record<string, any> }
   | { type: "message_deleted"; accountKey: string; channelId: string; messageId: string }
@@ -97,6 +98,7 @@ export class AccountManager {
   private wsMap = new Map<string, WsLike>();
   private reconnectTimers = new Map<string, number>();
   private reconnectAttempts = new Map<string, number>();
+  private connectedOnce = new Set<string>();
   private refreshTimers = new Map<string, number>();
   private pingTimer: number | null = null;
   private listeners = new Set<(ev: ManagerEvent) => void>();
@@ -685,6 +687,8 @@ export class AccountManager {
     const payload = (frame.payload && typeof frame.payload === "object" ? frame.payload : frame) as Record<string, any>;
 
     if (type === "auth_ok") {
+      const isReconnect = this.connectedOnce.has(accountKey);
+      this.connectedOnce.add(accountKey);
       this.reconnectAttempts.set(accountKey, 0);
       acc.connection = "connected";
       acc.lastError = null;
@@ -693,6 +697,10 @@ export class AccountManager {
       } catch {
         // ignore
       }
+      if (isReconnect) {
+        void this.refreshDirectoryState(accountKey);
+      }
+      this.emit({ type: "session_ready", accountKey, isReconnect });
       this.emit({ type: "accounts_changed" });
       return;
     }

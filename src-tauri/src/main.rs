@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod audio;
+mod autostart;
 mod net;
 mod pqc;
 mod proxy;
@@ -184,6 +186,12 @@ fn main() {
             // LAN LiveKit WSS Loopback Proxy
             proxy::proxy_start_wss,
             proxy::proxy_stop_wss,
+            // Native Linux Audio Output Detection & Routing
+            audio::media_list_output_devices,
+            audio::media_apply_output_device,
+            // Cross-Platform Launch at Startup
+            autostart::autostart_is_enabled,
+            autostart::autostart_set_enabled,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Campfire Pager");

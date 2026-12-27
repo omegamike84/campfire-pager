@@ -1334,10 +1334,18 @@ mod tests {
         assert_eq!(s2.get_pin("server:https://fam.example").unwrap().as_deref(), Some("abc123"));
         assert_eq!(s2.list_meta_contacts().unwrap().len(), 1);
 
-        // Verify raw DB file does not contain plaintext secret or pin
-        let raw_db = fs::read(dir.join(DB_FILENAME)).unwrap();
+        // Close SQLite connection before reading/removing files (required for Windows NTFS file locks & WAL flush).
+        drop(s2);
+
+        // Verify raw DB/WAL files do not contain plaintext secret or pin
         let needle = b"pq-key";
-        assert!(!raw_db.windows(needle.len()).any(|w| w == needle));
+        for fname in [DB_FILENAME, "pager.db-wal"] {
+            let p = dir.join(fname);
+            if p.exists() {
+                let raw_bytes = fs::read(&p).unwrap();
+                assert!(!raw_bytes.windows(needle.len()).any(|w| w == needle));
+            }
+        }
 
         let _ = fs::remove_dir_all(dir);
     }
@@ -1376,6 +1384,7 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].message_id, "m-0515");
 
+        drop(s);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1399,6 +1408,7 @@ mod tests {
                 assert_eq!(mode & 0o077, 0, "{fname} must not be group/world accessible (got {mode:o})");
             }
         }
+        drop(s);
         let _ = fs::remove_dir_all(dir);
     }
 }

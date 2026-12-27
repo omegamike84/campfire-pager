@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
-import type { DmThread, PresenceStatus } from "@campfire/sdk/browser";
+import type { DmThread, PresenceStatus, DecryptedMessage } from "@campfire/sdk/browser";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { CallOverlay } from "./components/CallOverlay";
 import { ChatView } from "./components/ChatView";
@@ -38,6 +38,7 @@ import {
   type AttachmentMeta,
   type CachedMessage,
   type ConversationRef,
+  type HistoryPageMeta,
   type KeystoreStatus,
   type LayoutMode,
   type MessageBodyData,
@@ -115,6 +116,8 @@ export function App() {
   const [openConvs, setOpenConvs] = useState<ConversationRef[]>([]);
   const [activeConvKey, setActiveConvKey] = useState<string | null>(null);
   const [messagesByConv, setMessagesByConv] = useState<Map<string, CachedMessage[]>>(new Map());
+  const [historyMetaByConv, setHistoryMetaByConv] = useState<Map<string, HistoryPageMeta>>(new Map());
+  const historyMetaRef = useRef<Map<string, HistoryPageMeta>>(new Map());
   const [lastReadByConv, setLastReadByConv] = useState<Map<string, string | null>>(new Map());
   const [attachmentPreviews, setAttachmentPreviews] = useState<Map<string, string>>(new Map());
   const [dismissedHistKeys, setDismissedHistKeys] = useState<Set<string>>(new Set());
@@ -138,6 +141,10 @@ export function App() {
   useEffect(() => {
     attachmentPreviewsRef.current = attachmentPreviews;
   }, [attachmentPreviews]);
+
+  useEffect(() => {
+    historyMetaRef.current = historyMetaByConv;
+  }, [historyMetaByConv]);
 
   useEffect(() => {
     prefsRef.current = prefs;
@@ -207,12 +214,20 @@ export function App() {
       }
 
       try {
-        const [st, loadedPrefs] = await Promise.all([storeStatus(), storeLoadPreferences()]);
+        const [st, loadedPrefs, osAutostart] = await Promise.all([
+          storeStatus(),
+          storeLoadPreferences(),
+          invoke<boolean>("autostart_is_enabled").catch(() => null),
+        ]);
         if (!alive) return;
+        const effectivePrefs =
+          typeof osAutostart === "boolean" && osAutostart !== loadedPrefs.launch_at_startup
+            ? { ...loadedPrefs, launch_at_startup: osAutostart }
+            : loadedPrefs;
         prefsLoadedRef.current = true;
-        setPrefs(loadedPrefs);
+        setPrefs(effectivePrefs);
         setKeystore(st);
-        if (loadedPrefs.start_minimized) {
+        if (effectivePrefs.start_minimized) {
           void invoke<boolean>("tray_hide_main").then((hidden) => {
             if (!hidden) {
               void import("@tauri-apps/api/window").then((m) => m.getCurrentWindow().minimize()).catch(() => {});
@@ -307,38 +322,81 @@ export function App() {
     hydratePreviewsForMessages(accountKey, channelId, cached);
   };
 
+  const setConvHistoryMeta = (accountKey: string, channelId: string, meta: HistoryPageMeta) => {
+    const key = `${accountKey}::${channelId}`;
+    setHistoryMetaByConv((prev) => {
+      const next = new Map(prev);
+      next.set(key, meta);
+      return next;
+    });
+    const nextRef = new Map(historyMetaRef.current);
+    nextRef.set(key, meta);
+    historyMetaRef.current = nextRef;
+    void emit("popout-history-meta", { accountKey, channelId, meta }).catch(() => {});
+  };
+
+  const mapDecryptedMessages = (
+    acc: AccountRuntimeState,
+    accountKey: string,
+    channelId: string,
+    remote: DecryptedMessage[],
+  ): CachedMessage[] => {
+    const dmParticipants = acc.dms.find((d) => d.channel_id === channelId)?.participants ?? [];
+    return remote.map((dec) => {
+      const bodyStr = typeof dec.envelope.body === "string" ? dec.envelope.body : "";
+      const authorName =
+        acc.friends.find((f) => f.peer_user_id === dec.author_id)?.display_name ||
+        dmParticipants.find((p) => p.id === dec.author_id)?.display_name ||
+        (dec.author_id === acc.payload.user_id
+          ? acc.payload.display_name || acc.payload.username
+          : dec.author_id.slice(0, 8));
+      return {
+        account_key: accountKey,
+        channel_id: channelId,
+        message_id: dec.id,
+        author_id: dec.author_id,
+        author_name: authorName,
+        epoch: dec.epoch,
+        created_at: dec.created_at ?? new Date().toISOString(),
+        edited_at: dec.edited_at ?? null,
+        reply_to_id: dec.reply_to_id ?? null,
+        message_type: dec.message_type || "text",
+        body_json: JSON.stringify(dec.envelope),
+        search_text: bodyStr,
+        verified: dec.signature_valid,
+      };
+    });
+  };
+
   const syncRemoteHistory = async (accountKey: string, channelId: string) => {
     const acc = manager.getAccount(accountKey);
     if (!acc) return;
     await reloadConversationMessages(accountKey, channelId);
     try {
+      const limit = Math.max(10, Math.min(100, prefsRef.current.history_sync_limit || 50));
+      const keyringBefore = Object.keys(acc.client.exportKeyring()).length;
       if (!acc.client.getLatestChannelCek(channelId)) {
         await acc.client.fetchAndUnwrapEnvelopes(channelId, 1).catch(() => 0);
       }
-      const remote = await acc.client.listMessages(channelId, 50);
-      const mapped: CachedMessage[] = remote.map((dec) => {
-        const bodyStr = typeof dec.envelope.body === "string" ? dec.envelope.body : "";
-        const authorName =
-          acc.friends.find((f) => f.peer_user_id === dec.author_id)?.display_name ||
-          (dec.author_id === acc.payload.user_id ? acc.payload.display_name : dec.author_id.slice(0, 8));
-        return {
-          account_key: accountKey,
-          channel_id: channelId,
-          message_id: dec.id,
-          author_id: dec.author_id,
-          author_name: authorName,
-          epoch: dec.epoch,
-          created_at: dec.created_at ?? new Date().toISOString(),
-          edited_at: dec.edited_at ?? null,
-          reply_to_id: dec.reply_to_id ?? null,
-          message_type: dec.message_type || "text",
-          body_json: JSON.stringify(dec.envelope),
-          search_text: bodyStr,
-          verified: dec.signature_valid,
-        };
+      const page = await acc.client.listMessagesPage(channelId, {
+        limit,
+        skipUndecryptable: true,
+        autoFetchEnvelopes: true,
       });
+      if (Object.keys(acc.client.exportKeyring()).length > keyringBefore) {
+        await manager.persistAccount(accountKey);
+      }
+      const mapped = mapDecryptedMessages(acc, accountKey, channelId, page.messages);
       await storeUpsertMessages(mapped, 500);
       await reloadConversationMessages(accountKey, channelId);
+      setConvHistoryMeta(accountKey, channelId, {
+        hasMore: page.has_more,
+        nextBeforeId: page.next_before_id,
+        nextBeforeCreatedAt: page.next_before_created_at,
+        skippedCount: page.skipped.length,
+        missingEpochs: page.missing_epochs,
+        loadingOlder: false,
+      });
       const map = await emojiCache.refreshServerEmojis(accountKey, acc.client, channelId);
       setEmojisByAccount((prev) => {
         const next = new Map(prev);
@@ -352,8 +410,49 @@ export function App() {
         customEmojis: Object.fromEntries(map.entries()),
         attachmentPreviews: Object.fromEntries(attachmentPreviewsRef.current.entries()),
       }).catch(() => {});
-    } catch {
-      // keep cached history visible offline
+    } catch (err) {
+      if (acc.connection === "connected") {
+        console.warn("[CampfirePager] Failed syncing remote history:", channelId, err);
+      }
+    }
+  };
+
+  const loadOlderRemoteHistory = async (accountKey: string, channelId: string) => {
+    const acc = manager.getAccount(accountKey);
+    const key = `${accountKey}::${channelId}`;
+    const cur = historyMetaRef.current.get(key);
+    if (!acc || !cur || !cur.hasMore || !cur.nextBeforeId || cur.loadingOlder) return;
+    setConvHistoryMeta(accountKey, channelId, { ...cur, loadingOlder: true });
+    try {
+      const limit = Math.max(10, Math.min(100, prefsRef.current.history_sync_limit || 50));
+      const keyringBefore = Object.keys(acc.client.exportKeyring()).length;
+      const page = await acc.client.listMessagesPage(channelId, {
+        limit,
+        beforeId: cur.nextBeforeId,
+        beforeCreatedAt: cur.nextBeforeCreatedAt ?? undefined,
+        skipUndecryptable: true,
+        autoFetchEnvelopes: true,
+      });
+      if (Object.keys(acc.client.exportKeyring()).length > keyringBefore) {
+        await manager.persistAccount(accountKey);
+      }
+      const mapped = mapDecryptedMessages(acc, accountKey, channelId, page.messages);
+      await storeUpsertMessages(mapped, 500);
+      await reloadConversationMessages(accountKey, channelId);
+      const mergedEpochs = [...new Set([...cur.missingEpochs, ...page.missing_epochs])].sort(
+        (a, b) => a - b,
+      );
+      setConvHistoryMeta(accountKey, channelId, {
+        hasMore: page.has_more,
+        nextBeforeId: page.next_before_id,
+        nextBeforeCreatedAt: page.next_before_created_at,
+        skippedCount: cur.skippedCount + page.skipped.length,
+        missingEpochs: mergedEpochs,
+        loadingOlder: false,
+      });
+    } catch (err) {
+      console.warn("[CampfirePager] Failed loading older messages:", channelId, err);
+      setConvHistoryMeta(accountKey, channelId, { ...cur, loadingOlder: false });
     }
   };
 
@@ -390,6 +489,9 @@ export function App() {
     };
     await storeUpsertMessages([cached]);
     upsertMessageInMemory(cached);
+    if (!historyMetaRef.current.has(`${accountKey}::${channelId}`)) {
+      void syncRemoteHistory(accountKey, channelId);
+    }
   };
 
   const editMessage = async (accountKey: string, channelId: string, messageId: string, body: string) => {
@@ -475,6 +577,37 @@ export function App() {
           return changed ? next : prev;
         });
         void invoke("tray_set_unread_badge", { count: manager.getTotalUnreadCount() }).catch(() => {});
+      } else if (ev.type === "session_ready") {
+        const acc = manager.getAccount(ev.accountKey);
+        const targetIds = new Set<string>();
+        for (const c of openConvsRef.current) {
+          if (c.accountKey === ev.accountKey) targetIds.add(c.channelId);
+        }
+        const prefix = `${ev.accountKey}::`;
+        for (const pk of popoutConvsRef.current) {
+          if (pk.startsWith(prefix)) targetIds.add(pk.slice(prefix.length));
+        }
+        if (acc) {
+          let unreadAdded = 0;
+          for (const dm of acc.dms) {
+            if (dm.unread_count > 0 && !targetIds.has(dm.channel_id) && unreadAdded < 6) {
+              targetIds.add(dm.channel_id);
+              unreadAdded += 1;
+            }
+          }
+          for (const [cid, rs] of acc.readStates.entries()) {
+            if (rs.unread_count > 0 && !targetIds.has(cid) && unreadAdded < 6) {
+              targetIds.add(cid);
+              unreadAdded += 1;
+            }
+          }
+        }
+        const list = [...targetIds];
+        void (async () => {
+          for (let i = 0; i < list.length; i += 3) {
+            await Promise.all(list.slice(i, i + 3).map((cid) => syncRemoteHistory(ev.accountKey, cid)));
+          }
+        })();
       } else if (ev.type === "cek_updated") {
         const key = `${ev.accountKey}::${ev.channelId}`;
         const isOpenMain = openConvsRef.current.some((c) => `${c.accountKey}::${c.channelId}` === key);
@@ -582,8 +715,16 @@ export function App() {
           customEmojis: Object.fromEntries(emojiMap.entries()),
           attachmentPreviews: Object.fromEntries(attachmentPreviewsRef.current.entries()),
         });
+        const existingMeta = historyMetaRef.current.get(`${accountKey}::${channelId}`);
+        if (existingMeta) {
+          void emit("popout-history-meta", { accountKey, channelId, meta: existingMeta }).catch(() => {});
+        }
         void syncRemoteHistory(accountKey, channelId);
       }
+    }).then((fn) => unsubs.push(fn));
+
+    void listen<{ accountKey: string; channelId: string }>("popout-load-older", (ev) => {
+      void loadOlderRemoteHistory(ev.payload.accountKey, ev.payload.channelId);
     }).then((fn) => unsubs.push(fn));
 
     void listen<{ accountKey: string; channelId: string; video: boolean; title: string }>(
@@ -675,6 +816,16 @@ export function App() {
       void storeSavePreferences(next);
       return next;
     });
+  };
+
+  const setLaunchAtStartup = async (enabled: boolean) => {
+    try {
+      const actual = await invoke<boolean>("autostart_set_enabled", { enabled });
+      updatePrefs({ launch_at_startup: actual });
+      flashToast(actual ? "Campfire Pager will launch at system startup" : "Removed Campfire Pager from system startup");
+    } catch (err) {
+      flashToast(`Could not update startup setting: ${String(err)}`);
+    }
   };
 
   const openConversation = (conv: ConversationRef, forcePopout = false) => {
@@ -917,7 +1068,7 @@ export function App() {
           onToggleCam={() => void callManager.toggleCamera()}
           onEndCall={() => void callManager.leaveCall(manager.getAccount(activeCall.accountKey))}
           onSwitchDevice={(kind, deviceId, label) => {
-            void callManager.switchDevice(kind, deviceId).catch((err) => flashToast(String(err)));
+            void callManager.switchDevice(kind, deviceId, label).catch((err) => flashToast(String(err)));
             if (kind === "audioinput") updatePrefs({ input_device: label });
             if (kind === "audiooutput") updatePrefs({ output_device: label });
             if (kind === "videoinput") updatePrefs({ video_device: label });
@@ -1127,6 +1278,8 @@ export function App() {
             customEmojis={emojisByAccount.get(activeConv.accountKey) ?? new Map()}
             attachmentPreviews={attachmentPreviews}
             lastReadMessageId={lastReadByConv.get(`${activeConv.accountKey}::${activeConv.channelId}`) ?? null}
+            historyMeta={historyMetaByConv.get(`${activeConv.accountKey}::${activeConv.channelId}`)}
+            onLoadOlderRemote={() => loadOlderRemoteHistory(activeConv.accountKey, activeConv.channelId)}
             metaContact={activeMeta}
             onSendMessage={(body, replyToId) => sendMessage(activeConv.accountKey, activeConv.channelId, body, replyToId)}
             onEditMessage={(mid, body) => editMessage(activeConv.accountKey, activeConv.channelId, mid, body)}
@@ -1203,6 +1356,7 @@ export function App() {
           keystoreStatus={keystore}
           accounts={accounts}
           onUpdatePrefs={updatePrefs}
+          onToggleAutostart={(enabled) => void setLaunchAtStartup(enabled)}
           onKeystoreChange={setKeystore}
           onRemoveAccount={(ak) => {
             const acc = manager.getAccount(ak);

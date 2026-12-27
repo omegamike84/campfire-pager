@@ -34,7 +34,32 @@ export class CallManager {
   private worker: Worker | null = null;
   private proxyId: string | null = null;
   private active: ActiveCallState | null = null;
+  private preferredOutput = "Default";
+  private outputRouteTimer: number | null = null;
   private listeners = new Set<(state: ActiveCallState | null) => void>();
+
+  private async applyOutputDevice(labelOrId?: string): Promise<void> {
+    if (!labelOrId) return;
+    this.preferredOutput = labelOrId;
+    if (this.room && labelOrId !== "Default" && navigator.mediaDevices?.enumerateDevices) {
+      const devices = await navigator.mediaDevices.enumerateDevices().catch(() => []);
+      const match = devices.find((d) => d.kind === "audiooutput" && (d.label === labelOrId || d.deviceId === labelOrId));
+      if (match?.deviceId) {
+        await this.room.switchActiveDevice("audiooutput", match.deviceId).catch(() => {});
+      }
+    }
+    await invoke("media_apply_output_device", { labelOrId }).catch(() => {});
+  }
+
+  private scheduleOutputRoute(labelOrId?: string): void {
+    const target = labelOrId ?? this.preferredOutput;
+    void this.applyOutputDevice(target);
+    if (this.outputRouteTimer !== null) window.clearTimeout(this.outputRouteTimer);
+    this.outputRouteTimer = window.setTimeout(() => {
+      this.outputRouteTimer = null;
+      void this.applyOutputDevice(this.preferredOutput);
+    }, 450);
+  }
 
   onChange(fn: (state: ActiveCallState | null) => void): () => void {
     this.listeners.add(fn);
@@ -93,7 +118,7 @@ export class CallManager {
     // Fail-closed: refuse unencrypted calls when SFrame E2EE is unavailable.
     if (!lk.isE2EESupported()) {
       throw new Error(
-        "WebView does not support SFrame E2EE (RTCRtpScriptTransform). Refusing unencrypted media call.",
+        "WebView does not support SFrame E2EE (RTCRtpScriptTransform / Encoded Insertable Streams). Refusing unencrypted media call.",
       );
     }
 
@@ -134,7 +159,12 @@ export class CallManager {
 
       room.on(lk.RoomEvent.ParticipantConnected, () => this.syncParticipants());
       room.on(lk.RoomEvent.ParticipantDisconnected, () => this.syncParticipants());
-      room.on(lk.RoomEvent.TrackSubscribed, () => this.syncParticipants());
+      room.on(lk.RoomEvent.TrackSubscribed, (track) => {
+        this.syncParticipants();
+        if (track.kind === "audio" && this.preferredOutput && this.preferredOutput !== "Default") {
+          this.scheduleOutputRoute(this.preferredOutput);
+        }
+      });
       room.on(lk.RoomEvent.TrackUnsubscribed, () => this.syncParticipants());
       room.on(lk.RoomEvent.LocalTrackPublished, () => this.syncParticipants());
       room.on(lk.RoomEvent.Disconnected, () => {
@@ -145,6 +175,7 @@ export class CallManager {
 
       await room.connect(connectUrl, joined.token);
       await room.setE2EEEnabled(true);
+      this.preferredOutput = preferredDevices?.output || "Default";
       if (preferredDevices && navigator.mediaDevices?.enumerateDevices) {
         const devices = await navigator.mediaDevices.enumerateDevices().catch(() => []);
         const applyByLabel = async (kind: MediaDeviceKind, label?: string) => {
@@ -155,8 +186,10 @@ export class CallManager {
           }
         };
         await applyByLabel("audioinput", preferredDevices.input);
-        await applyByLabel("audiooutput", preferredDevices.output);
         await applyByLabel("videoinput", preferredDevices.video);
+      }
+      if (this.preferredOutput && this.preferredOutput !== "Default") {
+        this.scheduleOutputRoute(this.preferredOutput);
       }
       await room.localParticipant.setMicrophoneEnabled(true);
       if (isVideo) {
@@ -183,8 +216,17 @@ export class CallManager {
     }
   }
 
-  async switchDevice(kind: "audioinput" | "audiooutput" | "videoinput", deviceId: string): Promise<void> {
-    if (!this.room || !deviceId) return;
+  async switchDevice(kind: "audioinput" | "audiooutput" | "videoinput", deviceId: string, label?: string): Promise<void> {
+    if (!deviceId) return;
+    if (kind === "audiooutput") {
+      this.preferredOutput = label || deviceId;
+      if (this.room) {
+        await this.room.switchActiveDevice("audiooutput", deviceId).catch(() => {});
+      }
+      await invoke("media_apply_output_device", { labelOrId: label || deviceId }).catch(() => {});
+      return;
+    }
+    if (!this.room) return;
     await this.room.switchActiveDevice(kind, deviceId);
   }
 
@@ -215,6 +257,10 @@ export class CallManager {
   }
 
   private async cleanupResources(): Promise<void> {
+    if (this.outputRouteTimer !== null) {
+      window.clearTimeout(this.outputRouteTimer);
+      this.outputRouteTimer = null;
+    }
     if (this.room) {
       try {
         await this.room.disconnect();

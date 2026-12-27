@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Campfire Pager needs microphone access for end-to-end encrypted audio and video calls.</string>
+  <key>NSCameraUsageDescription</key>
+  <string>Campfire Pager needs camera access for end-to-end encrypted video calls.</string>
+</dict>
+</plist>

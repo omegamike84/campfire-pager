@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import type { PagerPreferences } from "../types";
 
 export type SoundCue = "buddy_online" | "buddy_offline" | "message" | "ring";
@@ -28,9 +29,16 @@ export function playCue(prefs: PagerPreferences, cue: SoundCue): void {
     }
     el.volume = Math.max(0, Math.min(1, prefs.sound_volume));
     el.currentTime = 0;
-    void el.play().catch(() => {
-      // ignore autoplay restriction
-    });
+    void el
+      .play()
+      .then(() => {
+        if (prefs.output_device && prefs.output_device !== "Default") {
+          void invoke("media_apply_output_device", { labelOrId: prefs.output_device }).catch(() => {});
+        }
+      })
+      .catch(() => {
+        // ignore autoplay restriction
+      });
   } catch {
     // ignore missing audio backend
   }

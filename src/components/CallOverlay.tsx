@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { ActiveCallState, CallParticipantTile } from "../services/callManager";
 import { IconLock, IconPopOut, IconVolumeOff } from "./Icons";
@@ -50,14 +51,26 @@ function Tile({ tile }: { tile: CallParticipantTile }) {
 
 export function CallOverlay({ call, preferredDevices, onToggleMic, onToggleCam, onEndCall, onSwitchDevice, onPopOut }: Props) {
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
+  const [nativeOutputs, setNativeOutputs] = useState<Array<{ id: string; label: string; is_default: boolean }>>([]);
   const [selectedMic, setSelectedMic] = useState("");
   const [selectedSpeaker, setSelectedSpeaker] = useState("");
   const [selectedCam, setSelectedCam] = useState("");
 
   useEffect(() => {
-    if (!navigator.mediaDevices?.enumerateDevices) return;
-    void navigator.mediaDevices.enumerateDevices().then((list) => {
+    void (async () => {
+      const list = navigator.mediaDevices?.enumerateDevices
+        ? await navigator.mediaDevices.enumerateDevices().catch(() => [])
+        : [];
       setDevices(list);
+      const webSpeakers = list.filter((d) => d.kind === "audiooutput");
+      const native =
+        webSpeakers.length === 0
+          ? await invoke<Array<{ id: string; label: string; is_default: boolean }>>(
+              "media_list_output_devices",
+            ).catch(() => [])
+          : [];
+      setNativeOutputs(native);
+
       const pick = (kind: MediaDeviceKind, prefLabel?: string) => {
         const subset = list.filter((d) => d.kind === kind);
         if (prefLabel && prefLabel !== "Default") {
@@ -67,21 +80,39 @@ export function CallOverlay({ call, preferredDevices, onToggleMic, onToggleCam, 
         return subset[0]?.deviceId ?? "";
       };
       setSelectedMic(pick("audioinput", preferredDevices?.input));
-      setSelectedSpeaker(pick("audiooutput", preferredDevices?.output));
+      if (webSpeakers.length > 0) {
+        setSelectedSpeaker(pick("audiooutput", preferredDevices?.output));
+      } else if (native.length > 0) {
+        const pref = preferredDevices?.output;
+        const matched =
+          pref && pref !== "Default"
+            ? native.find((s) => s.label === pref || s.id === pref)
+            : native.find((s) => s.is_default);
+        setSelectedSpeaker(matched?.id ?? native[0].id);
+      } else {
+        setSelectedSpeaker("");
+      }
       setSelectedCam(pick("videoinput", preferredDevices?.video));
-    }).catch(() => {});
+    })();
   }, [call.callId]);
 
   const mics = devices.filter((d) => d.kind === "audioinput");
-  const speakers = devices.filter((d) => d.kind === "audiooutput");
+  const webSpeakers = devices.filter((d) => d.kind === "audiooutput");
+  const speakers =
+    webSpeakers.length > 0
+      ? webSpeakers.map((d, i) => ({ deviceId: d.deviceId, label: d.label || `Speaker ${i + 1}` }))
+      : nativeOutputs.map((s) => ({ deviceId: s.id, label: s.label }));
   const cams = devices.filter((d) => d.kind === "videoinput");
 
   const handleSelect = (kind: "audioinput" | "audiooutput" | "videoinput", deviceId: string) => {
     if (kind === "audioinput") setSelectedMic(deviceId);
     if (kind === "audiooutput") setSelectedSpeaker(deviceId);
     if (kind === "videoinput") setSelectedCam(deviceId);
-    const dev = devices.find((d) => d.kind === kind && d.deviceId === deviceId);
-    onSwitchDevice?.(kind, deviceId, dev?.label || "Default");
+    const label =
+      kind === "audiooutput"
+        ? speakers.find((s) => s.deviceId === deviceId)?.label || "Default"
+        : devices.find((d) => d.kind === kind && d.deviceId === deviceId)?.label || "Default";
+    onSwitchDevice?.(kind, deviceId, label);
   };
 
   return (
