@@ -97,6 +97,7 @@ export interface PersistedAccountPayload {
   ca_pem?: string | null;
   max_upload_bytes?: number;
   cek_keyring: Record<string, string>;
+  dm_ratchet_states?: Record<string, Record<string, any>>;
   presence_override?: PresenceStatus | null;
   server_sig_fingerprint?: string;
 }

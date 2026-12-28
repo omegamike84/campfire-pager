@@ -507,8 +507,7 @@ export function App() {
     if (!acc) throw new Error("Account disconnected");
     await manager.ensureChannelCek(accountKey, channelId);
     const env = { v: 1, kind: "text" as const, body };
-    const deniable =
-      manager.supportsDeniableDm(accountKey) && manager.isDirect1to1Dm(accountKey, channelId);
+    const deniable = manager.shouldSendDeniableDm(accountKey, channelId);
     let sent: Record<string, any>;
     try {
       sent = await acc.client.sendMessage(channelId, env, {
@@ -525,6 +524,9 @@ export function App() {
       } else {
         throw err;
       }
+    }
+    if (manager.hasActiveDmRatchet(accountKey, channelId)) {
+      await manager.persistAccount(accountKey);
     }
     const cached: CachedMessage = {
       account_key: accountKey,
@@ -557,8 +559,7 @@ export function App() {
       ? { ...inMem }
       : (await storeListMessages(accountKey, channelId, 500)).find((m) => m.message_id === messageId);
     const epoch = target?.epoch ?? acc.client.getLatestChannelCek(channelId)?.epoch ?? 1;
-    const deniable =
-      manager.supportsDeniableDm(accountKey) && manager.isDirect1to1Dm(accountKey, channelId);
+    const deniable = manager.shouldSendDeniableDm(accountKey, channelId);
     await acc.client.editMessage(channelId, messageId, { v: 1, kind: "text", body }, epoch, {
       deniable,
     });
@@ -1082,9 +1083,7 @@ export function App() {
       if (res.meta) {
         await manager.ensureChannelCek(ctx.accountKey, ctx.channelId);
         const env = { v: 1, kind: "text" as const, body: `📎 Sent file: ${res.meta.filename}`, attachments: [res.meta] };
-        const deniable =
-          manager.supportsDeniableDm(ctx.accountKey) &&
-          manager.isDirect1to1Dm(ctx.accountKey, ctx.channelId);
+        const deniable = manager.shouldSendDeniableDm(ctx.accountKey, ctx.channelId);
         let sent: Record<string, any>;
         try {
           sent = await acc.client.sendMessage(ctx.channelId, env as any, { deniable });
@@ -1095,6 +1094,9 @@ export function App() {
           } else {
             throw err;
           }
+        }
+        if (manager.hasActiveDmRatchet(ctx.accountKey, ctx.channelId)) {
+          await manager.persistAccount(ctx.accountKey);
         }
         const cached: CachedMessage = {
           account_key: ctx.accountKey,

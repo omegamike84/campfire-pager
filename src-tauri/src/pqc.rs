@@ -482,6 +482,66 @@ pub fn kem_decapsulate(recipient_priv: &[u8], kem_ct: &[u8]) -> Result<Vec<u8>, 
 }
 
 // ---------------------------------------------------------------------------
+// Standalone ML-KEM-768 & X25519 Primitives (SPQR Double Ratchet / TreeKEM)
+// ---------------------------------------------------------------------------
+
+pub fn mlkem768_keygen() -> Result<(Vec<u8>, Vec<u8>), String> {
+    let (ek, dk) = ml_kem_768::KG::try_keygen().map_err(|e| format!("ML-KEM keygen: {e}"))?;
+    Ok((ek.into_bytes().to_vec(), dk.into_bytes().to_vec()))
+}
+
+pub fn mlkem768_encapsulate(pub_bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
+    if pub_bytes.len() != MLKEM768_PUB_LEN {
+        return Err(format!("Invalid ML-KEM-768 public key length: {}", pub_bytes.len()));
+    }
+    let arr: [u8; MLKEM768_PUB_LEN] = pub_bytes.try_into().map_err(|_| "bad mlkem pub")?;
+    let ek = ml_kem_768::EncapsKey::try_from_bytes(arr)
+        .map_err(|e| format!("Invalid ML-KEM-768 public key: {e}"))?;
+    let (ss, ct) = ek.try_encaps().map_err(|e| format!("ML-KEM encaps failed: {e}"))?;
+    Ok((ct.into_bytes().to_vec(), ss.into_bytes().to_vec()))
+}
+
+pub fn mlkem768_decapsulate(priv_bytes: &[u8], ct_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if ct_bytes.len() != MLKEM768_CT_LEN {
+        return Err(format!("Invalid ML-KEM-768 ciphertext length: {}", ct_bytes.len()));
+    }
+    let dk = parse_mlkem_priv(priv_bytes)?;
+    let arr: [u8; MLKEM768_CT_LEN] = ct_bytes.try_into().map_err(|_| "bad mlkem ct")?;
+    let ct = ml_kem_768::CipherText::try_from_bytes(arr)
+        .map_err(|e| format!("Invalid ML-KEM-768 ciphertext: {e}"))?;
+    let ss = dk.try_decaps(&ct).map_err(|e| format!("ML-KEM decaps failed: {e}"))?;
+    Ok(ss.into_bytes().to_vec())
+}
+
+pub fn x25519_keygen() -> Result<(Vec<u8>, Vec<u8>), String> {
+    let mut priv_bytes = Zeroizing::new([0u8; X25519_PRIV_LEN]);
+    getrandom::getrandom(priv_bytes.as_mut()).map_err(|e| e.to_string())?;
+    let secret = X25519Secret::from(*priv_bytes);
+    let public = X25519Public::from(&secret);
+    Ok((public.as_bytes().to_vec(), secret.as_bytes().to_vec()))
+}
+
+pub fn x25519_dh(priv_bytes: &[u8], peer_pub_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if priv_bytes.len() != X25519_PRIV_LEN {
+        return Err(format!("Invalid X25519 private key length: {}", priv_bytes.len()));
+    }
+    if peer_pub_bytes.len() != X25519_PUB_LEN {
+        return Err(format!("Invalid X25519 public key length: {}", peer_pub_bytes.len()));
+    }
+    let mut priv_arr = Zeroizing::new([0u8; X25519_PRIV_LEN]);
+    priv_arr.copy_from_slice(priv_bytes);
+    let secret = X25519Secret::from(*priv_arr);
+    let peer_arr: [u8; X25519_PUB_LEN] = peer_pub_bytes.try_into().map_err(|_| "bad x25519 pub")?;
+    let peer_pub = X25519Public::from(peer_arr);
+    let shared = secret.diffie_hellman(&peer_pub);
+    let ss_bytes = Zeroizing::new(*shared.as_bytes());
+    if bool::from(ss_bytes.ct_eq(&[0u8; 32])) {
+        return Err("Rejected all-zero X25519 shared secret (RFC 7748 Section 6.1)".into());
+    }
+    Ok(ss_bytes.to_vec())
+}
+
+// ---------------------------------------------------------------------------
 // Hybrid Signatures: Ed25519 + ML-DSA-65 (pure mode, empty context)
 // ---------------------------------------------------------------------------
 
@@ -946,6 +1006,83 @@ pub fn pqc_kem_decapsulate(
     let ct = b64_dec_capped(&ct_b64, MAX_PQC_SMALL_BYTES)?;
     let ss = Zeroizing::new(kem_decapsulate(&s, &ct)?);
     Ok(b64_enc(&ss))
+}
+
+#[tauri::command]
+pub async fn pqc_mlkem_keygen(window: tauri::WebviewWindow) -> Result<KeypairDto, String> {
+    crate::require_main_window(&window)?;
+    tokio::task::spawn_blocking(|| {
+        let (p, s) = mlkem768_keygen()?;
+        let s = Zeroizing::new(s);
+        Ok(KeypairDto { public_key_b64: b64_enc(&p), private_key_b64: b64_enc(&s) })
+    })
+    .await
+    .map_err(|e| format!("Crypto task failed: {e}"))?
+}
+
+#[tauri::command]
+pub fn pqc_mlkem_encapsulate(
+    window: tauri::WebviewWindow,
+    pub_b64: String,
+) -> Result<KemEncapDto, String> {
+    crate::require_main_window(&window)?;
+    let pub_b = b64_dec_capped(&pub_b64, MAX_PQC_SMALL_BYTES)?;
+    let (ct, ss) = mlkem768_encapsulate(&pub_b)?;
+    let ss = Zeroizing::new(ss);
+    Ok(KemEncapDto { ciphertext_b64: b64_enc(&ct), shared_secret_b64: b64_enc(&ss) })
+}
+
+#[tauri::command]
+pub fn pqc_mlkem_decapsulate(
+    window: tauri::WebviewWindow,
+    priv_b64: String,
+    ct_b64: String,
+) -> Result<String, String> {
+    crate::require_main_window(&window)?;
+    let s = b64_dec_secret(&priv_b64, MAX_PQC_SMALL_BYTES)?;
+    let ct = b64_dec_capped(&ct_b64, MAX_PQC_SMALL_BYTES)?;
+    let ss = Zeroizing::new(mlkem768_decapsulate(&s, &ct)?);
+    Ok(b64_enc(&ss))
+}
+
+#[tauri::command]
+pub fn pqc_x25519_keygen(window: tauri::WebviewWindow) -> Result<KeypairDto, String> {
+    crate::require_main_window(&window)?;
+    let (p, s) = x25519_keygen()?;
+    let s = Zeroizing::new(s);
+    Ok(KeypairDto { public_key_b64: b64_enc(&p), private_key_b64: b64_enc(&s) })
+}
+
+#[tauri::command]
+pub fn pqc_x25519_dh(
+    window: tauri::WebviewWindow,
+    priv_b64: String,
+    peer_pub_b64: String,
+) -> Result<String, String> {
+    crate::require_main_window(&window)?;
+    let s = b64_dec_secret(&priv_b64, 64)?;
+    let peer_pub = b64_dec_capped(&peer_pub_b64, 64)?;
+    let ss = Zeroizing::new(x25519_dh(&s, &peer_pub)?);
+    Ok(b64_enc(&ss))
+}
+
+#[tauri::command]
+pub fn pqc_hkdf_sha384(
+    window: tauri::WebviewWindow,
+    ikm_b64: String,
+    salt_b64: String,
+    info_b64: String,
+    length: usize,
+) -> Result<String, String> {
+    crate::require_main_window(&window)?;
+    if length == 0 || length > 255 * 48 {
+        return Err(format!("Invalid HKDF-SHA384 output length: {length}"));
+    }
+    let ikm = b64_dec_secret(&ikm_b64, MAX_PQC_SMALL_BYTES)?;
+    let salt = b64_dec_capped(&salt_b64, MAX_PQC_SMALL_BYTES)?;
+    let info = b64_dec_capped(&info_b64, MAX_PQC_SMALL_BYTES)?;
+    let okm = Zeroizing::new(hkdf_sha384(&ikm, &salt, &info, length)?);
+    Ok(b64_enc(&okm))
 }
 
 #[tauri::command]
@@ -2025,5 +2162,346 @@ mod tests {
         assert_eq!(hex::encode(&dm_ct), dm["ciphertext_hex"].as_str().unwrap());
         let dm_dec = aead_decrypt(&dm_kobj, &dm_nonce, &dm_ct, &dm_aad).unwrap();
         assert_eq!(unpad_message_payload(&dm_dec).unwrap(), dm_raw);
+    }
+
+    #[test]
+    fn verifies_mlkem768_and_x25519_primitives() {
+        let (ek, dk) = mlkem768_keygen().unwrap();
+        assert_eq!(ek.len(), MLKEM768_PUB_LEN);
+        assert_eq!(dk.len(), MLKEM768_PRIV_LEN);
+        let (ct, ss1) = mlkem768_encapsulate(&ek).unwrap();
+        assert_eq!(ct.len(), MLKEM768_CT_LEN);
+        let ss2 = mlkem768_decapsulate(&dk, &ct).unwrap();
+        assert_eq!(ss1, ss2);
+
+        let (a_pub, a_priv) = x25519_keygen().unwrap();
+        let (b_pub, b_priv) = x25519_keygen().unwrap();
+        assert_eq!(x25519_dh(&a_priv, &b_pub).unwrap(), x25519_dh(&b_priv, &a_pub).unwrap());
+        assert!(x25519_dh(&a_priv, &[0u8; 32]).is_err());
+    }
+
+    #[test]
+    fn verifies_pqc_ratchet_v1_vectors_byte_for_byte() {
+        let raw = include_str!("../../../campfire-sdk/vectors/pqc_ratchet_v1_vectors.json");
+        let v: Value = serde_json::from_str(raw).expect("parse pqc_ratchet_v1_vectors.json");
+
+        // Constants
+        let c = &v["constants"];
+        assert_eq!(c["sender_chain_init_prefix_utf8"].as_str().unwrap(), "campfire-sender-chain-v1|");
+        assert_eq!(c["msg_ratchet_step_info_utf8"].as_str().unwrap(), "campfire-msg-ratchet-v1");
+        assert_eq!(c["msg_ratchet_aad_prefix_utf8"].as_str().unwrap(), "campfire-msg-ratchet-aad-v1|");
+        assert_eq!(c["max_skipped_chain_keys"].as_u64().unwrap(), 256);
+        assert_eq!(c["prekey_sig_domain_utf8"].as_str().unwrap(), "campfire-prekey-sig-v1|");
+        assert_eq!(c["pqxdh_salt_utf8"].as_str().unwrap(), "campfire-pqxdh-v1");
+        assert_eq!(c["spqr_dh_ratchet_info_utf8"].as_str().unwrap(), "campfire-dm-dh-ratchet-v1");
+        assert_eq!(c["spqr_pq_ratchet_info_utf8"].as_str().unwrap(), "campfire-dm-pq-ratchet-v1");
+        assert_eq!(c["spqr_chain_step_info_utf8"].as_str().unwrap(), "campfire-dm-chain-v1");
+        assert_eq!(c["spqr_kem_interval"].as_u64().unwrap(), 16);
+
+        // Sender chain init
+        let sci = &v["sender_chain_init"];
+        let sci_cek = hex::decode(sci["cek_hex"].as_str().unwrap()).unwrap();
+        let sci_info = format!(
+            "{}{}|{}|{}",
+            c["sender_chain_init_prefix_utf8"].as_str().unwrap(),
+            sci["channel_id"].as_str().unwrap().to_lowercase(),
+            sci["epoch"].as_u64().unwrap(),
+            sci["sender_device_id"].as_str().unwrap().to_lowercase(),
+        );
+        assert_eq!(hex::encode(sci_info.as_bytes()), sci["expected_info_hex"].as_str().unwrap());
+        let mut ck = hkdf_sha384(&sci_cek, &[], sci_info.as_bytes(), 32).unwrap();
+        assert_eq!(hex::encode(&ck), sci["expected_chain_key_0_hex"].as_str().unwrap());
+
+        // Sender chain steps
+        let step_info = c["msg_ratchet_step_info_utf8"].as_str().unwrap().as_bytes();
+        for step in v["msg_ratchet_steps"].as_array().unwrap() {
+            assert_eq!(hex::encode(&ck), step["input_chain_key_hex"].as_str().unwrap());
+            let okm = hkdf_sha384(&ck, &[], step_info, 64).unwrap();
+            assert_eq!(hex::encode(&okm[..32]), step["next_chain_key_hex"].as_str().unwrap());
+            assert_eq!(hex::encode(&okm[32..64]), step["message_key_hex"].as_str().unwrap());
+            ck = okm[..32].to_vec();
+        }
+
+        // Message ratchet AAD
+        let aad_v = &v["msg_ratchet_aad"];
+        let aad_with = format!(
+            "{}{}|{}|{}|{}|{}|{}|{}",
+            c["msg_ratchet_aad_prefix_utf8"].as_str().unwrap(),
+            aad_v["channel_id"].as_str().unwrap().to_lowercase(),
+            aad_v["obj_uuid"].as_str().unwrap().to_lowercase(),
+            aad_v["author_id"].as_str().unwrap().to_lowercase(),
+            aad_v["epoch"].as_u64().unwrap(),
+            aad_v["sender_device_id"].as_str().unwrap().to_lowercase(),
+            aad_v["chain_index"].as_u64().unwrap(),
+            aad_v["reply_to_id"].as_str().unwrap().to_lowercase(),
+        );
+        assert_eq!(aad_with, aad_v["expected_utf8"].as_str().unwrap());
+        assert_eq!(hex::encode(aad_with.as_bytes()), aad_v["expected_hex"].as_str().unwrap());
+        let aad_no_rep = format!(
+            "{}{}|{}|{}|{}|{}|{}|",
+            c["msg_ratchet_aad_prefix_utf8"].as_str().unwrap(),
+            aad_v["channel_id"].as_str().unwrap().to_lowercase(),
+            aad_v["obj_uuid"].as_str().unwrap().to_lowercase(),
+            aad_v["author_id"].as_str().unwrap().to_lowercase(),
+            aad_v["epoch"].as_u64().unwrap(),
+            aad_v["sender_device_id"].as_str().unwrap().to_lowercase(),
+            aad_v["chain_index"].as_u64().unwrap(),
+        );
+        assert_eq!(aad_no_rep, aad_v["expected_no_reply_utf8"].as_str().unwrap());
+        assert_eq!(hex::encode(aad_no_rep.as_bytes()), aad_v["expected_no_reply_hex"].as_str().unwrap());
+
+        // Prekey signature payload
+        let pk = &v["prekey_sig_payload"];
+        let spk_priv: [u8; 32] = hex::decode(pk["spk_x25519_priv_hex"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let spk_pub = X25519Public::from(&X25519Secret::from(spk_priv));
+        assert_eq!(hex::encode(spk_pub.as_bytes()), pk["spk_x25519_pub_hex"].as_str().unwrap());
+        let mut pk_payload = format!(
+            "{}|{}|",
+            pk["device_id"].as_str().unwrap().to_lowercase(),
+            pk["signed_prekey_id"].as_u64().unwrap(),
+        )
+        .into_bytes();
+        pk_payload.extend_from_slice(spk_pub.as_bytes());
+        pk_payload.extend_from_slice(&hex::decode(pk["spk_mlkem_pub_hex"].as_str().unwrap()).unwrap());
+        assert_eq!(hex::encode(&pk_payload), pk["expected_payload_hex"].as_str().unwrap());
+        let mut pk_sign_in = c["prekey_sig_domain_utf8"].as_str().unwrap().as_bytes().to_vec();
+        pk_sign_in.extend_from_slice(&pk_payload);
+        assert_eq!(hex::encode(&pk_sign_in), pk["expected_signing_input_hex"].as_str().unwrap());
+
+        // PQXDH shared secret derivation (without & with OPK)
+        let pqv = &v["pqxdh_sk"];
+        let init_ik_priv = hex::decode(pqv["init_ik_x25519_priv_hex"].as_str().unwrap()).unwrap();
+        let init_ek_priv = hex::decode(pqv["init_ek_x25519_priv_hex"].as_str().unwrap()).unwrap();
+        let resp_spk_pub = hex::decode(pqv["resp_spk_x25519_pub_hex"].as_str().unwrap()).unwrap();
+        let resp_opk_pub = hex::decode(pqv["resp_opk_x25519_pub_hex"].as_str().unwrap()).unwrap();
+        let dh_ek_spk = x25519_dh(&init_ek_priv, &resp_spk_pub).unwrap();
+        let dh_ik_spk = x25519_dh(&init_ik_priv, &resp_spk_pub).unwrap();
+        let dh_ek_opk = x25519_dh(&init_ek_priv, &resp_opk_pub).unwrap();
+        assert_eq!(hex::encode(&dh_ek_spk), pqv["dh_ek_spk_hex"].as_str().unwrap());
+        assert_eq!(hex::encode(&dh_ik_spk), pqv["dh_ik_spk_hex"].as_str().unwrap());
+        assert_eq!(hex::encode(&dh_ek_opk), pqv["dh_ek_opk_hex"].as_str().unwrap());
+
+        let kem_ss_spk = hex::decode(pqv["kem_ss_spk_hex"].as_str().unwrap()).unwrap();
+        let kem_ss_opk = hex::decode(pqv["kem_ss_opk_hex"].as_str().unwrap()).unwrap();
+        let pqxdh_info = format!(
+            "{}|{}|{}",
+            pqv["dm_id"].as_str().unwrap().to_lowercase(),
+            pqv["init_device_id"].as_str().unwrap().to_lowercase(),
+            pqv["resp_device_id"].as_str().unwrap().to_lowercase(),
+        );
+        assert_eq!(hex::encode(pqxdh_info.as_bytes()), pqv["expected_info_hex"].as_str().unwrap());
+        let pqxdh_salt = c["pqxdh_salt_utf8"].as_str().unwrap().as_bytes();
+
+        let mut ikm_no_opk = Vec::with_capacity(96);
+        ikm_no_opk.extend_from_slice(&dh_ek_spk);
+        ikm_no_opk.extend_from_slice(&dh_ik_spk);
+        ikm_no_opk.extend_from_slice(&kem_ss_spk);
+        let sk_no_opk = hkdf_sha384(&ikm_no_opk, pqxdh_salt, pqxdh_info.as_bytes(), 32).unwrap();
+        assert_eq!(hex::encode(&sk_no_opk), pqv["expected_sk_without_opk_hex"].as_str().unwrap());
+
+        let mut ikm_opk = ikm_no_opk.clone();
+        ikm_opk.extend_from_slice(&dh_ek_opk);
+        ikm_opk.extend_from_slice(&kem_ss_opk);
+        let sk_opk = hkdf_sha384(&ikm_opk, pqxdh_salt, pqxdh_info.as_bytes(), 32).unwrap();
+        assert_eq!(hex::encode(&sk_opk), pqv["expected_sk_with_opk_hex"].as_str().unwrap());
+
+        // SPQR DH ratchet step
+        let sdh = &v["spqr_dh_ratchet_step"];
+        let dh_rk = hex::decode(sdh["root_key_hex"].as_str().unwrap()).unwrap();
+        let l_priv = hex::decode(sdh["local_x25519_priv_hex"].as_str().unwrap()).unwrap();
+        let r_pub = hex::decode(sdh["remote_x25519_pub_hex"].as_str().unwrap()).unwrap();
+        let dh_ss = x25519_dh(&l_priv, &r_pub).unwrap();
+        assert_eq!(hex::encode(&dh_ss), sdh["x25519_dh_hex"].as_str().unwrap());
+        let mut dh_ikm = Vec::with_capacity(64);
+        dh_ikm.extend_from_slice(&dh_rk);
+        dh_ikm.extend_from_slice(&dh_ss);
+        let dh_okm = hkdf_sha384(
+            &dh_ikm,
+            &[],
+            c["spqr_dh_ratchet_info_utf8"].as_str().unwrap().as_bytes(),
+            64,
+        )
+        .unwrap();
+        assert_eq!(hex::encode(&dh_okm[..32]), sdh["expected_next_root_key_hex"].as_str().unwrap());
+        assert_eq!(hex::encode(&dh_okm[32..64]), sdh["expected_new_chain_key_hex"].as_str().unwrap());
+
+        // SPQR PQ ratchet step
+        let spq = &v["spqr_pq_ratchet_step"];
+        let pq_rk = hex::decode(spq["root_key_hex"].as_str().unwrap()).unwrap();
+        let kem_ss = hex::decode(spq["kem_ss_hex"].as_str().unwrap()).unwrap();
+        let mut pq_ikm = Vec::with_capacity(64);
+        pq_ikm.extend_from_slice(&pq_rk);
+        pq_ikm.extend_from_slice(&kem_ss);
+        let pq_okm = hkdf_sha384(
+            &pq_ikm,
+            &[],
+            c["spqr_pq_ratchet_info_utf8"].as_str().unwrap().as_bytes(),
+            64,
+        )
+        .unwrap();
+        assert_eq!(hex::encode(&pq_okm[..32]), spq["expected_next_root_key_hex"].as_str().unwrap());
+        assert_eq!(hex::encode(&pq_okm[32..64]), spq["expected_new_chain_key_hex"].as_str().unwrap());
+
+        // SPQR chain step
+        let sch = &v["spqr_chain_step"];
+        let ch_in = hex::decode(sch["chain_key_hex"].as_str().unwrap()).unwrap();
+        let ch_okm = hkdf_sha384(
+            &ch_in,
+            &[],
+            c["spqr_chain_step_info_utf8"].as_str().unwrap().as_bytes(),
+            64,
+        )
+        .unwrap();
+        assert_eq!(hex::encode(&ch_okm[..32]), sch["expected_next_chain_key_hex"].as_str().unwrap());
+        assert_eq!(hex::encode(&ch_okm[32..64]), sch["expected_message_key_hex"].as_str().unwrap());
+    }
+
+    #[test]
+    fn verifies_pqc_scale_v2_vectors_byte_for_byte() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../campfire-sdk/vectors/pqc_scale_v2_vectors.json"
+        );
+        let raw_json = std::fs::read_to_string(path).expect("read pqc_scale_v2_vectors.json");
+        let v: Value = serde_json::from_str(&raw_json).expect("parse pqc_scale_v2_vectors.json");
+        let c = &v["constants"];
+
+        // 1. Merkle-batch CEK signing & proof verification
+        let mb = &v["merkle_batch"];
+        let leaf_dom = c["cek_merkle_leaf_domain"].as_str().unwrap().as_bytes();
+        let node_dom = c["cek_merkle_node_domain"].as_str().unwrap().as_bytes();
+        let batch_sig_dom = c["cek_merkle_batch_sig_domain"].as_str().unwrap().as_bytes();
+        let mb_ch = mb["channel_id"].as_str().unwrap();
+        let mb_ep = mb["epoch"].as_u64().unwrap();
+        let mb_sdev = mb["sender_device_id"].as_str().unwrap();
+        let mb_leaf_count = mb["leaf_count"].as_u64().unwrap() as u32;
+        let mb_root = hex::decode(mb["merkle_root_hex"].as_str().unwrap()).unwrap();
+        let mb_pub = b64_dec(mb["sender_ik_sig_pub_b64"].as_str().unwrap()).unwrap();
+        let mb_sig = b64_dec(mb["batch_sig_b64"].as_str().unwrap()).unwrap();
+
+        let verify_proof = |leaf: &[u8], proof: &[Value]| -> Vec<u8> {
+            let mut acc = leaf.to_vec();
+            for step in proof {
+                let sib = hex::decode(step["hash"].as_str().unwrap()).unwrap();
+                let side = step["side"].as_str().unwrap();
+                let mut h = Sha384::new();
+                h.update(node_dom);
+                if side == "L" {
+                    h.update(&sib);
+                    h.update(&acc);
+                } else {
+                    h.update(&acc);
+                    h.update(&sib);
+                }
+                acc = h.finalize().to_vec();
+            }
+            acc
+        };
+
+        for env in mb["envelopes"].as_array().unwrap() {
+            let rdev = env["recipient_device_id"].as_str().unwrap();
+            let kem_ct = b64_dec(env["kem_ciphertext_b64"].as_str().unwrap()).unwrap();
+            let wrapped = b64_dec(env["wrapped_cek_b64"].as_str().unwrap()).unwrap();
+            let aad = build_cek_env_aad(mb_ch, mb_ep, mb_sdev, rdev).unwrap();
+            let mut sig_payload = Vec::with_capacity(aad.len() + 1 + kem_ct.len() + wrapped.len());
+            sig_payload.extend_from_slice(&aad);
+            sig_payload.push(b'|');
+            sig_payload.extend_from_slice(&kem_ct);
+            sig_payload.extend_from_slice(&wrapped);
+
+            let mut lh = Sha384::new();
+            lh.update(leaf_dom);
+            lh.update(&sig_payload);
+            let leaf = lh.finalize().to_vec();
+            assert_eq!(hex::encode(&leaf), env["leaf_hash_hex"].as_str().unwrap());
+            assert_eq!(verify_proof(&leaf, env["merkle_proof"].as_array().unwrap()), mb_root);
+        }
+
+        let tampered_idx = mb["tampered_proof_envelope_index"].as_u64().unwrap() as usize;
+        let tampered_leaf = hex::decode(
+            mb["envelopes"][tampered_idx]["leaf_hash_hex"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_ne!(
+            verify_proof(&tampered_leaf, mb["tampered_proof"].as_array().unwrap()),
+            mb_root
+        );
+
+        let uuid_bytes = |u: &str| -> [u8; 16] {
+            let h = u.replace('-', "");
+            hex::decode(h).unwrap().try_into().unwrap()
+        };
+        let mut root_payload = Vec::with_capacity(92);
+        root_payload.extend_from_slice(&uuid_bytes(mb_ch));
+        root_payload.extend_from_slice(&mb_ep.to_be_bytes());
+        root_payload.extend_from_slice(&uuid_bytes(mb_sdev));
+        root_payload.extend_from_slice(&mb_root);
+        root_payload.extend_from_slice(&mb_leaf_count.to_be_bytes());
+        assert_eq!(hex::encode(&root_payload), mb["root_sig_payload_hex"].as_str().unwrap());
+        assert!(hybrid_verify(&mb_pub, batch_sig_dom, &root_payload, &mb_sig));
+        assert!(!hybrid_verify(&mb_pub, MSG_SIG_DOMAIN, &root_payload, &mb_sig));
+
+        // 2. Hybrid PQ-TreeKEM v2 commit signature & path/CEK derivation
+        let tk = &v["treekem_v2"];
+        let tk_pub = b64_dec(tk["sender_ik_sig_pub_b64"].as_str().unwrap()).unwrap();
+        let tk_payload = b64_dec(tk["canonical_sig_payload_b64"].as_str().unwrap()).unwrap();
+        let tk_ch = tk["channel_id"].as_str().unwrap();
+        let tk_ep = tk["epoch"].as_u64().unwrap();
+        let cp = &tk["commit_payload"];
+        let tk_sig = b64_dec(cp["sender_sig_b64"].as_str().unwrap()).unwrap();
+        let tk_sig_dom = c["treekem_commit_sig_domain"].as_str().unwrap().as_bytes();
+        assert!(hybrid_verify(&tk_pub, tk_sig_dom, &tk_payload, &tk_sig));
+        assert!(!hybrid_verify(&tk_pub, MSG_SIG_DOMAIN, &tk_payload, &tk_sig));
+
+        let tk_wrap_info = c["treekem_wrap_info"].as_str().unwrap().as_bytes();
+        let tk_wrap_aad_pfx = c["treekem_wrap_aad_prefix"].as_str().unwrap().as_bytes();
+        let tk_path_info = c["treekem_path_info"].as_str().unwrap().as_bytes();
+        let tk_cek_info = c["treekem_cek_info"].as_str().unwrap().as_bytes();
+        let tk_node_priv_info = c["treekem_node_priv_info"].as_str().unwrap().as_bytes();
+        let tk_node_priv_aad_pfx = c["treekem_node_priv_aad_prefix"].as_str().unwrap().as_bytes();
+
+        // Derive CEK from copath ciphertext (u=0, target=2), (u=1, target=9), and (u=3, target=8)
+        let expected_cek = hex::decode(tk["expected_cek_hex"].as_str().unwrap()).unwrap();
+        let init_privs = tk["initial_node_privs_b64"].as_object().unwrap();
+        let updated = cp["updated_nodes"].as_array().unwrap();
+        for cpe in cp["copath_ciphertexts"].as_array().unwrap() {
+            let u = cpe["node_idx"].as_u64().unwrap();
+            let target = cpe["target_node_idx"].as_u64().unwrap();
+            let target_priv = b64_dec(init_privs[&target.to_string()].as_str().unwrap()).unwrap();
+            let kem_ct = b64_dec(cpe["kem_ciphertext_b64"].as_str().unwrap()).unwrap();
+            let wrapped = b64_dec(cpe["wrapped_path_secret_b64"].as_str().unwrap()).unwrap();
+            let ss = kem_decapsulate(&target_priv, &kem_ct).unwrap();
+            let wrap_key = hkdf_sha384(&ss, &[], tk_wrap_info, 32).unwrap();
+            let mut wrap_aad = tk_wrap_aad_pfx.to_vec();
+            wrap_aad.extend_from_slice(format!("{tk_ch}|{tk_ep}|{u}|{target}").as_bytes());
+            let mut cur_secret = aead_decrypt(&wrap_key, &wrapped[..12], &wrapped[12..], &wrap_aad).unwrap();
+
+            let mut cur_node = u;
+            loop {
+                if let Some(upd) = updated.iter().find(|n| n["node_idx"].as_u64().unwrap() == cur_node) {
+                    let enc_priv = b64_dec(upd["encrypted_node_priv_b64"].as_str().unwrap()).unwrap();
+                    let node_pub = b64_dec(upd["node_pub_b64"].as_str().unwrap()).unwrap();
+                    let priv_key = hkdf_sha384(&cur_secret, &[], tk_node_priv_info, 32).unwrap();
+                    let mut p_aad = tk_node_priv_aad_pfx.to_vec();
+                    p_aad.extend_from_slice(format!("{tk_ch}|{tk_ep}|{cur_node}").as_bytes());
+                    let dec_priv = aead_decrypt(&priv_key, &enc_priv[..12], &enc_priv[12..], &p_aad).unwrap();
+                    assert_eq!(kem_public_from_private(&dec_priv).unwrap(), node_pub);
+                }
+                if cur_node == 0 {
+                    break;
+                }
+                cur_node = (cur_node - 1) / 2;
+                let mut next_info = tk_path_info.to_vec();
+                next_info.extend_from_slice(format!("{tk_ch}|{tk_ep}|{cur_node}").as_bytes());
+                cur_secret = hkdf_sha384(&cur_secret, &[], &next_info, 32).unwrap();
+            }
+            let mut cek_info = tk_cek_info.to_vec();
+            cek_info.extend_from_slice(format!("{tk_ch}|{tk_ep}").as_bytes());
+            let cek = hkdf_sha384(&cur_secret, &[], &cek_info, 32).unwrap();
+            assert_eq!(cek, expected_cek);
+        }
     }
 }

@@ -10,7 +10,7 @@ interface Props {
   onClose: () => void;
 }
 
-function formatSafetyCode(hexFp: string): string {
+export function formatSafetyCode(hexFp: string): string {
   const clean = hexFp.replace(/[^0-9a-fA-F]/g, "").toUpperCase();
   const chunks: string[] = [];
   for (let i = 0; i < clean.length; i += 4) {

@@ -12,6 +12,7 @@ import { serializeKeypairPayload, type AccountManager } from "../services/accoun
 import type { PersistedAccountPayload } from "../types";
 import { sanitizeDownloadFilename } from "../utils/filename";
 import { useEscapeKey } from "../utils/modal";
+import { formatSafetyCode } from "./FingerprintModal";
 
 type AuthMode = "login" | "register" | "claim";
 
@@ -32,6 +33,8 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
   const [tofuStatus, setTofuStatus] = useState<"new" | "matched" | "mismatch">("new");
   const [pinnedFp, setPinnedFp] = useState<string | null>(null);
   const [tofuConfirmed, setTofuConfirmed] = useState(false);
+  const [repinStep, setRepinStep] = useState<0 | 1>(0);
+  const [repinBusy, setRepinBusy] = useState(false);
 
   const [mode, setMode] = useState<AuthMode>("login");
   const [username, setUsername] = useState("");
@@ -72,6 +75,7 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
       setNormalizedUrl(norm);
       setServerInfo(info);
       setPinnedFp(existing ?? null);
+      setRepinStep(0);
       if (existing !== undefined) {
         if (existing.toLowerCase() === actualFp) {
           setTofuStatus("matched");
@@ -80,7 +84,7 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
           setTofuStatus("mismatch");
           setTofuConfirmed(false);
           setError(
-            `SECURITY WARNING: Server PQ identity key CHANGED! Pinned ${existing.slice(0, 16)}…, received ${actualFp.slice(0, 16)}…. Connection blocked.`,
+            "Security warning: This server's saved security key changed. Connection is blocked until you verify with the server admin or replace the saved key.",
           );
         }
       } else {
@@ -94,8 +98,26 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
     }
   };
 
+  const handleConfirmRepin = async () => {
+    if (!serverInfo || tofuStatus !== "mismatch" || repinStep !== 1) return;
+    setRepinBusy(true);
+    setError(null);
+    try {
+      const actualFp = serverInfo.server_sig_fingerprint_sha384.trim().toLowerCase();
+      await manager.tofuStore.repinKey(normalizeServerPinKey(normalizedUrl), actualFp);
+      setPinnedFp(actualFp);
+      setTofuStatus("matched");
+      setTofuConfirmed(true);
+      setRepinStep(0);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setRepinBusy(false);
+    }
+  };
+
   const proceedToAuth = async () => {
-    if (!serverInfo || !tofuConfirmed || tofuStatus === "mismatch") return;
+    if (!serverInfo || !tofuConfirmed || tofuStatus === "mismatch" || repinBusy) return;
     setError(null);
     try {
       await manager.tofuStore.verifyServerInfo(serverInfo, normalizedUrl);
@@ -345,14 +367,56 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
                   Version {serverInfo.server_version} · Suite: <code>{serverInfo.pqc_suite_version}</code>
                   {serverInfo.require_invite ? " · Invite Required" : " · Open Registration"}
                 </div>
-                <div class="fingerprint-box">{serverInfo.server_sig_fingerprint_sha384}</div>
+                <div class="fingerprint-box">{formatSafetyCode(serverInfo.server_sig_fingerprint_sha384)}</div>
                 {tofuStatus === "mismatch" && (
-                  <div class="alert alert-danger">
-                    Pinned fingerprint mismatch (expected {pinnedFp?.slice(0, 24)}…). Refusing to connect.
+                  <div class="stack">
+                    <div class="alert alert-danger">
+                      <strong>Saved security key does not match.</strong> This can happen after a server reinstall, or if someone is trying to intercept your connection. Do not continue unless the server admin confirmed the new Safety Code below.
+                    </div>
+                    <div class="small muted">Saved Safety Code (Old)</div>
+                    <div class="fingerprint-box">{formatSafetyCode(pinnedFp ?? "")}</div>
+                    <div class="small muted">Received Safety Code (New)</div>
+                    <div class="fingerprint-box">{formatSafetyCode(serverInfo.server_sig_fingerprint_sha384)}</div>
+                    {repinStep === 0 ? (
+                      <div class="row-start">
+                        <button
+                          class="btn"
+                          type="button"
+                          disabled={repinBusy}
+                          onClick={() => setRepinStep(1)}
+                        >
+                          Forget Old Pin & Trust New Key
+                        </button>
+                      </div>
+                    ) : (
+                      <div class="alert alert-warning stack">
+                        <div class="small">
+                          Are you sure? Replacing the saved key stops warning about this change and trusts the new Safety Code for future connections.
+                        </div>
+                        <div class="row-start">
+                          <button
+                            class="btn"
+                            type="button"
+                            disabled={repinBusy}
+                            onClick={() => setRepinStep(0)}
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            class="btn btn-danger"
+                            type="button"
+                            disabled={repinBusy}
+                            onClick={() => void handleConfirmRepin()}
+                          >
+                            {repinBusy ? "Updating…" : "Confirm: Replace Saved Key"}
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
                 {tofuStatus === "matched" && (
-                  <div class="small muted">Verified against pinned server key.</div>
+                  <div class="small muted">Verified against your saved server key.</div>
                 )}
                 {tofuStatus === "new" && (
                   <label class="checkbox-row">
@@ -361,14 +425,14 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
                       checked={tofuConfirmed}
                       onChange={(e) => setTofuConfirmed((e.target as HTMLInputElement).checked)}
                     />
-                    <span>I trust this server's safety fingerprint.</span>
+                    <span>I trust this server's Safety Code.</span>
                   </label>
                 )}
                 <div class="row-end">
                   <button
                     class="btn btn-primary"
                     type="button"
-                    disabled={!tofuConfirmed || tofuStatus === "mismatch"}
+                    disabled={!tofuConfirmed || tofuStatus === "mismatch" || repinBusy}
                     onClick={() => void proceedToAuth()}
                   >
                     Continue

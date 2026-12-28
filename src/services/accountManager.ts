@@ -2,6 +2,7 @@ import {
   b64Decode,
   b64Encode,
   CampfirePortableClient,
+  PortableSpqrDoubleRatchet,
   PortableTofuMismatchError,
   PortableTofuPinStore,
   utf8Decode,
@@ -17,10 +18,12 @@ import {
 import {
   createTauriCryptoProvider,
   createTauriFetch,
+  createTauriMlkemProvider,
   createTauriWsFactory,
   registerAllowedOrigin,
   setServerCaPem,
 } from "../sdk/tauriAdapters";
+import { computeShouldSendDeniableDm } from "./deniablePolicy";
 import { sanitizeUntrustedText } from "../utils/chatFormat";
 import {
   makeAccountKey,
@@ -44,6 +47,7 @@ export interface AccountRuntimeState {
   dms: DmThread[];
   channels: Channel[];
   readStates: Map<string, ReadState>;
+  dmRatchets: Map<string, PortableSpqrDoubleRatchet>;
   missingHistoricalKeysNotice: boolean;
   capabilities: string[];
 }
@@ -90,6 +94,7 @@ function jwtExpMs(token?: string): number | null {
 
 export class AccountManager {
   readonly crypto = createTauriCryptoProvider();
+  readonly mlkem = createTauriMlkemProvider();
   readonly fetchImpl = createTauriFetch();
   readonly wsFactory = createTauriWsFactory();
   readonly pinStorage = new TauriPinStorage();
@@ -151,7 +156,7 @@ export class AccountManager {
       if (row.payload.ca_pem) {
         await setServerCaPem(row.payload.server_url, row.payload.ca_pem);
       }
-      const client = this.buildClient(row.payload);
+      const { client, dmRatchets } = this.buildClient(row.payload);
       const state: AccountRuntimeState = {
         accountKey: row.accountKey,
         payload: row.payload,
@@ -166,6 +171,7 @@ export class AccountManager {
         dms: [],
         channels: [],
         readStates: new Map(),
+        dmRatchets,
         missingHistoricalKeysNotice: false,
         capabilities: [],
       };
@@ -178,7 +184,10 @@ export class AccountManager {
     this.emit({ type: "accounts_changed" });
   }
 
-  private buildClient(payload: PersistedAccountPayload): CampfirePortableClient {
+  private buildClient(payload: PersistedAccountPayload): {
+    client: CampfirePortableClient;
+    dmRatchets: Map<string, PortableSpqrDoubleRatchet>;
+  } {
     const client = new CampfirePortableClient(payload.server_url, {
       cryptoProvider: this.crypto,
       fetchImpl: this.fetchImpl,
@@ -201,7 +210,29 @@ export class AccountManager {
     if (payload.cek_keyring && Object.keys(payload.cek_keyring).length > 0) {
       client.importKeyring(payload.cek_keyring);
     }
-    return client;
+    const dmRatchets = new Map<string, PortableSpqrDoubleRatchet>();
+    if (payload.dm_ratchet_states && typeof payload.dm_ratchet_states === "object") {
+      for (const [channelId, rawState] of Object.entries(payload.dm_ratchet_states)) {
+        if (!rawState || typeof rawState !== "object") continue;
+        try {
+          const normCid = channelId.trim().toLowerCase();
+          const ratchet = PortableSpqrDoubleRatchet.fromState(rawState, this.mlkem);
+          dmRatchets.set(normCid, ratchet);
+          client.setDmRatchet(normCid, ratchet);
+        } catch (err) {
+          console.warn("[CampfirePager] Failed to restore DM ratchet state:", channelId, err);
+        }
+      }
+    }
+    return { client, dmRatchets };
+  }
+
+  private exportDmRatchetStates(acc: AccountRuntimeState): Record<string, Record<string, any>> {
+    const out: Record<string, Record<string, any>> = {};
+    for (const [cid, ratchet] of acc.dmRatchets.entries()) {
+      out[cid] = ratchet.exportState();
+    }
+    return out;
   }
 
   createTemporaryClient(serverUrl: string): CampfirePortableClient {
@@ -244,6 +275,7 @@ export class AccountManager {
       dms: [],
       channels: [],
       readStates: new Map(),
+      dmRatchets: new Map(),
       missingHistoricalKeysNotice: Boolean(options.missingHistoricalKeys),
       capabilities: [],
     };
@@ -288,6 +320,7 @@ export class AccountManager {
     acc.payload.access_token = acc.client.getAccessToken();
     acc.payload.refresh_token = acc.client.getRefreshToken();
     acc.payload.cek_keyring = acc.client.exportKeyring();
+    acc.payload.dm_ratchet_states = this.exportDmRatchetStates(acc);
     await storeUpsertAccount(
       accountKey,
       acc.payload.server_url,
@@ -763,7 +796,7 @@ export class AccountManager {
           verified: dec.signature_valid,
         };
         await storeUpsertMessages([cached]);
-        if (unwrappedNewCek) {
+        if (unwrappedNewCek || this.hasActiveDmRatchet(accountKey, channelId)) {
           await this.persistAccount(accountKey);
         }
         await this.ackDmMessagesIfNeeded(
@@ -844,6 +877,50 @@ export class AccountManager {
           this.emit({ type: "cek_updated", accountKey, channelId });
           this.emit({ type: "accounts_changed" });
         }
+      }
+      return;
+    }
+
+    if (type === "treekem_commit") {
+      const channelId = String(payload.channel_id ?? "");
+      if (!channelId) return;
+      const incomingEpoch = Number(payload.epoch ?? 0);
+      const sinceEpoch =
+        Number.isFinite(incomingEpoch) && incomingEpoch > 0 ? incomingEpoch : undefined;
+      const applied = await acc.client.applyTreekemCommitEvent(channelId, sinceEpoch).catch(() => 0);
+      if (applied > 0) {
+        const latest = acc.client.getLatestChannelCek(channelId);
+        if (latest) {
+          const dm = acc.dms.find((d) => d.channel_id === channelId);
+          if (dm && latest.epoch > dm.current_key_epoch) dm.current_key_epoch = latest.epoch;
+          const ch = acc.channels.find((c) => c.id === channelId);
+          if (ch && latest.epoch > ch.current_key_epoch) ch.current_key_epoch = latest.epoch;
+        }
+        await this.persistAccount(accountKey);
+        await this.decryptGroupDmNames(acc);
+        this.emit({ type: "cek_updated", accountKey, channelId });
+        this.emit({ type: "accounts_changed" });
+      }
+      return;
+    }
+
+    if (type === "community_migration_announced") {
+      try {
+        const verified = await acc.client.verifyAndApplyDomainMigration(payload);
+        await registerAllowedOrigin(verified.new_api_base_url);
+        if (acc.payload.ca_pem) {
+          await setServerCaPem(verified.new_api_base_url, acc.payload.ca_pem).catch(() => {});
+        }
+        acc.payload.server_url = verified.new_api_base_url;
+        acc.payload.home_domain = verified.new_domain || acc.payload.home_domain;
+        acc.payload.server_sig_fingerprint = verified.new_server_sig_fp;
+        await this.persistAccount(accountKey);
+        this.stopAccountTimersAndWs(accountKey);
+        this.reconnectAttempts.set(accountKey, 0);
+        this.emit({ type: "accounts_changed" });
+        void this.startAccountSession(accountKey);
+      } catch (err) {
+        console.warn("[CampfirePager] Rejected community_migration_announced:", err);
       }
       return;
     }
@@ -990,6 +1067,38 @@ export class AccountManager {
     return Boolean(dm && !dm.is_group);
   }
 
+  async setDmRatchetSession(
+    accountKey: string,
+    channelId: string,
+    ratchet: PortableSpqrDoubleRatchet,
+  ): Promise<void> {
+    const acc = this.accounts.get(accountKey);
+    if (!acc) throw new Error("Account disconnected");
+    const normCid = channelId.trim().toLowerCase();
+    const prev = acc.dmRatchets.get(normCid);
+    if (prev && prev !== ratchet) {
+      prev.wipe();
+    }
+    acc.dmRatchets.set(normCid, ratchet);
+    acc.client.setDmRatchet(normCid, ratchet);
+    await this.persistAccount(accountKey);
+  }
+
+  hasActiveDmRatchet(accountKey: string, channelId: string): boolean {
+    const acc = this.accounts.get(accountKey);
+    if (!acc) return false;
+    const normCid = channelId.trim().toLowerCase();
+    return acc.dmRatchets.has(normCid) || acc.client.hasDmRatchet(normCid);
+  }
+
+  shouldSendDeniableDm(accountKey: string, channelId: string): boolean {
+    return computeShouldSendDeniableDm({
+      supportsDeniableDm: this.supportsDeniableDm(accountKey),
+      isDirect1to1Dm: this.isDirect1to1Dm(accountKey, channelId),
+      hasActiveDmRatchet: this.hasActiveDmRatchet(accountKey, channelId),
+    });
+  }
+
   supportsDeniableDm(accountKey: string): boolean {
     const acc = this.accounts.get(accountKey);
     if (!acc) return false;
@@ -1078,12 +1187,15 @@ export class AccountManager {
       this.stopAccountTimersAndWs(key);
       const acc = this.accounts.get(key);
       if (acc) {
+        for (const r of acc.dmRatchets.values()) r.wipe();
+        acc.dmRatchets.clear();
         acc.client.zeroizeSecrets();
         acc.payload.ik_sig_priv_b64 = "";
         acc.payload.dk_kem_priv_b64 = "";
         acc.payload.access_token = undefined;
         acc.payload.refresh_token = undefined;
         acc.payload.cek_keyring = {};
+        acc.payload.dm_ratchet_states = {};
       }
     }
     this.accounts.clear();

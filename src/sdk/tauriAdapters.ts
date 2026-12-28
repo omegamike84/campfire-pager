@@ -6,6 +6,7 @@ import {
   randomUuid,
   type CampfireCryptoProvider,
   type KdfParams,
+  type PortableMlkemProvider,
   type WsFactory,
   type WsLike,
 } from "@campfire/sdk/browser";
@@ -428,6 +429,35 @@ export function createTauriCryptoProvider(): CampfireCryptoProvider {
         plaintext: b64Decode(res.plaintext_b64),
         isFinal: res.is_final,
       };
+    },
+  };
+}
+
+export function createTauriMlkemProvider(): PortableMlkemProvider {
+  return {
+    async mlkemKeygen() {
+      const kp = await invoke<KeypairDto>("pqc_mlkem_keygen");
+      return {
+        publicKey: b64Decode(kp.public_key_b64),
+        privateKey: b64Decode(kp.private_key_b64),
+      };
+    },
+    async mlkemEncapsulate(publicKey) {
+      const res = await invoke<KemEncapDto>("pqc_mlkem_encapsulate", {
+        pubB64: b64Encode(publicKey),
+      });
+      return {
+        ciphertext: b64Decode(res.ciphertext_b64),
+        sharedSecret: b64Decode(res.shared_secret_b64),
+      };
+    },
+    async mlkemDecapsulate(privateKey, ciphertext) {
+      return b64Decode(
+        await invoke<string>("pqc_mlkem_decapsulate", {
+          privB64: b64Encode(privateKey),
+          ctB64: b64Encode(ciphertext),
+        }),
+      );
     },
   };
 }
