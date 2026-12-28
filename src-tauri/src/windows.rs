@@ -1,5 +1,6 @@
 //! Independent pop-out chat/call windows anchored to the main session core.
 
+use campfire_tauri_core::store::PopoutScopeState;
 use std::sync::Mutex;
 use tauri::{AppHandle, LogicalSize, Manager, State, WebviewUrl, WebviewWindowBuilder};
 
@@ -49,6 +50,7 @@ pub fn set_main_window_layout_mode(
 pub async fn open_popout_window(
     window: tauri::WebviewWindow,
     app: AppHandle,
+    scope: State<'_, PopoutScopeState>,
     popout_id: String,
     title: String,
     account_key: String,
@@ -78,11 +80,15 @@ pub async fn open_popout_window(
     let route = format!(
         "index.html?popout=1&accountKey={encoded_ak}&channelId={encoded_ch}&kind={encoded_kind}&title={encoded_title}"
     );
-    WebviewWindowBuilder::new(&app, label, WebviewUrl::App(route.into()))
+    scope.register(label.clone(), account_key, channel_id);
+    if let Err(e) = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(route.into()))
         .title(title)
         .inner_size(520.0, 560.0)
         .min_inner_size(340.0, 360.0)
         .build()
-        .map_err(|e| format!("Failed creating pop-out window: {e}"))?;
+    {
+        scope.unregister(&label);
+        return Err(format!("Failed creating pop-out window: {e}"));
+    }
     Ok(())
 }

@@ -12,7 +12,7 @@ use hotkeys::HotkeyState;
 use net::NetState;
 use proxy::ProxyState;
 use std::sync::atomic::Ordering;
-use store::{StoreConfig, StoreState};
+use store::{PopoutScopeState, StoreConfig, StoreState};
 use tauri::webview::{PermissionKind, PermissionResponse};
 use tauri::{Manager, WindowEvent};
 use tray::TrayState;
@@ -64,6 +64,7 @@ fn main() {
         .manage(NetState::default())
         .manage(ProxyState::default())
         .manage(StoreState::default())
+        .manage(PopoutScopeState::default())
         .manage(AutostartState::new(AutostartConfig::pager()))
         .manage(HotkeyState::default())
         .manage(TrayState::default())
@@ -81,6 +82,10 @@ fn main() {
         })
         .on_window_event(|window, event| {
             if window.label() != "main" {
+                if matches!(event, WindowEvent::Destroyed) {
+                    let scope = window.app_handle().state::<PopoutScopeState>();
+                    scope.unregister(window.label());
+                }
                 return;
             }
             if let WindowEvent::CloseRequested { api, .. } = event {
