@@ -378,16 +378,39 @@ export function App() {
       if (!acc.client.getLatestChannelCek(channelId)) {
         await acc.client.fetchAndUnwrapEnvelopes(channelId, 1).catch(() => 0);
       }
+      const is1to1 = manager.isDirect1to1Dm(accountKey, channelId);
       const page = await acc.client.listMessagesPage(channelId, {
         limit,
         skipUndecryptable: true,
         autoFetchEnvelopes: true,
+        allowDeniable1to1: is1to1,
       });
       if (Object.keys(acc.client.exportKeyring()).length > keyringBefore) {
         await manager.persistAccount(accountKey);
       }
       const mapped = mapDecryptedMessages(acc, accountKey, channelId, page.messages);
       await storeUpsertMessages(mapped, 500);
+      const dm = acc.dms.find(
+        (d) =>
+          d.channel_id.toLowerCase() === channelId.trim().toLowerCase() ||
+          d.dm_id.toLowerCase() === channelId.trim().toLowerCase(),
+      );
+      if (dm && !dm.is_group) {
+        if (dm.retention_mode === "delete_on_delivery") {
+          await manager.ackDmMessagesIfNeeded(
+            accountKey,
+            channelId,
+            mapped.map((m) => m.message_id),
+          );
+        } else {
+          const forcedAckIds = page.messages
+            .filter((m) => m.requires_delivery_ack)
+            .map((m) => m.id);
+          if (forcedAckIds.length > 0) {
+            await manager.ackDmMessagesIfNeeded(accountKey, channelId, forcedAckIds, true);
+          }
+        }
+      }
       await reloadConversationMessages(accountKey, channelId);
       setConvHistoryMeta(accountKey, channelId, {
         hasMore: page.has_more,
@@ -426,18 +449,41 @@ export function App() {
     try {
       const limit = Math.max(10, Math.min(100, prefsRef.current.history_sync_limit || 50));
       const keyringBefore = Object.keys(acc.client.exportKeyring()).length;
+      const is1to1 = manager.isDirect1to1Dm(accountKey, channelId);
       const page = await acc.client.listMessagesPage(channelId, {
         limit,
         beforeId: cur.nextBeforeId,
         beforeCreatedAt: cur.nextBeforeCreatedAt ?? undefined,
         skipUndecryptable: true,
         autoFetchEnvelopes: true,
+        allowDeniable1to1: is1to1,
       });
       if (Object.keys(acc.client.exportKeyring()).length > keyringBefore) {
         await manager.persistAccount(accountKey);
       }
       const mapped = mapDecryptedMessages(acc, accountKey, channelId, page.messages);
       await storeUpsertMessages(mapped, 500);
+      const dm = acc.dms.find(
+        (d) =>
+          d.channel_id.toLowerCase() === channelId.trim().toLowerCase() ||
+          d.dm_id.toLowerCase() === channelId.trim().toLowerCase(),
+      );
+      if (dm && !dm.is_group) {
+        if (dm.retention_mode === "delete_on_delivery") {
+          await manager.ackDmMessagesIfNeeded(
+            accountKey,
+            channelId,
+            mapped.map((m) => m.message_id),
+          );
+        } else {
+          const forcedAckIds = page.messages
+            .filter((m) => m.requires_delivery_ack)
+            .map((m) => m.id);
+          if (forcedAckIds.length > 0) {
+            await manager.ackDmMessagesIfNeeded(accountKey, channelId, forcedAckIds, true);
+          }
+        }
+      }
       await reloadConversationMessages(accountKey, channelId);
       const mergedEpochs = [...new Set([...cur.missingEpochs, ...page.missing_epochs])].sort(
         (a, b) => a - b,
@@ -461,13 +507,21 @@ export function App() {
     if (!acc) throw new Error("Account disconnected");
     await manager.ensureChannelCek(accountKey, channelId);
     const env = { v: 1, kind: "text" as const, body };
+    const deniable =
+      manager.supportsDeniableDm(accountKey) && manager.isDirect1to1Dm(accountKey, channelId);
     let sent: Record<string, any>;
     try {
-      sent = await acc.client.sendMessage(channelId, env, { replyToId: replyToId ?? undefined });
+      sent = await acc.client.sendMessage(channelId, env, {
+        replyToId: replyToId ?? undefined,
+        deniable,
+      });
     } catch (err) {
       if (isHttpStatus(err, 409)) {
         await manager.ensureChannelCek(accountKey, channelId, { forceRefresh: true });
-        sent = await acc.client.sendMessage(channelId, env, { replyToId: replyToId ?? undefined });
+        sent = await acc.client.sendMessage(channelId, env, {
+          replyToId: replyToId ?? undefined,
+          deniable,
+        });
       } else {
         throw err;
       }
@@ -485,7 +539,7 @@ export function App() {
       message_type: "text",
       body_json: JSON.stringify(env),
       search_text: body,
-      verified: true,
+      verified: !deniable,
     };
     await storeUpsertMessages([cached]);
     upsertMessageInMemory(cached);
@@ -503,11 +557,16 @@ export function App() {
       ? { ...inMem }
       : (await storeListMessages(accountKey, channelId, 500)).find((m) => m.message_id === messageId);
     const epoch = target?.epoch ?? acc.client.getLatestChannelCek(channelId)?.epoch ?? 1;
-    await acc.client.editMessage(channelId, messageId, { v: 1, kind: "text", body }, epoch);
+    const deniable =
+      manager.supportsDeniableDm(accountKey) && manager.isDirect1to1Dm(accountKey, channelId);
+    await acc.client.editMessage(channelId, messageId, { v: 1, kind: "text", body }, epoch, {
+      deniable,
+    });
     if (target) {
       target.body_json = JSON.stringify({ v: 1, kind: "text", body });
       target.search_text = body;
       target.edited_at = new Date().toISOString();
+      target.verified = deniable ? false : target.verified;
       await storeUpsertMessages([target]);
       upsertMessageInMemory(target);
     }
@@ -953,13 +1012,16 @@ export function App() {
       if (res.meta) {
         await manager.ensureChannelCek(ctx.accountKey, ctx.channelId);
         const env = { v: 1, kind: "text" as const, body: `📎 Sent file: ${res.meta.filename}`, attachments: [res.meta] };
+        const deniable =
+          manager.supportsDeniableDm(ctx.accountKey) &&
+          manager.isDirect1to1Dm(ctx.accountKey, ctx.channelId);
         let sent: Record<string, any>;
         try {
-          sent = await acc.client.sendMessage(ctx.channelId, env as any);
+          sent = await acc.client.sendMessage(ctx.channelId, env as any, { deniable });
         } catch (err) {
           if (isHttpStatus(err, 409)) {
             await manager.ensureChannelCek(ctx.accountKey, ctx.channelId, { forceRefresh: true });
-            sent = await acc.client.sendMessage(ctx.channelId, env as any);
+            sent = await acc.client.sendMessage(ctx.channelId, env as any, { deniable });
           } else {
             throw err;
           }
@@ -977,7 +1039,7 @@ export function App() {
           message_type: "text",
           body_json: JSON.stringify(env),
           search_text: env.body,
-          verified: true,
+          verified: !deniable,
         };
         await storeUpsertMessages([cached]);
         upsertMessageInMemory(cached);
@@ -1297,6 +1359,39 @@ export function App() {
               const dm = activeAcc.dms.find((d) => d.channel_id === activeConv.channelId);
               if (dm) setGroupDmModal({ open: true, existing: { accountKey: activeConv.accountKey, dm } });
             }}
+            retentionMode={
+              activeConv.kind === "dm"
+                ? (activeAcc.dms.find((d) => d.channel_id === activeConv.channelId)?.retention_mode as
+                    | "archive"
+                    | "disappearing"
+                    | "delete_on_delivery"
+                    | undefined) ?? "archive"
+                : undefined
+            }
+            disappearingTtlSeconds={
+              activeConv.kind === "dm"
+                ? activeAcc.dms.find((d) => d.channel_id === activeConv.channelId)?.disappearing_ttl_seconds ?? null
+                : null
+            }
+            canDeleteOnDelivery={
+              activeConv.kind === "dm" &&
+              (manager.supportsDeleteOnDelivery(activeConv.accountKey) ||
+                activeAcc.dms.find((d) => d.channel_id === activeConv.channelId)?.retention_mode ===
+                  "delete_on_delivery")
+            }
+            onChangeRetention={
+              activeConv.kind === "dm"
+                ? (() => {
+                    const dm = activeAcc.dms.find((d) => d.channel_id === activeConv.channelId);
+                    if (!dm || dm.is_group) return undefined;
+                    return (mode, ttl) => {
+                      void manager
+                        .setDmRetention(activeConv.accountKey, dm.dm_id, mode, ttl)
+                        .catch((err) => flashToast(String(err)));
+                    };
+                  })()
+                : undefined
+            }
             onVerifyFingerprint={() =>
               activeConv.peerUserId &&
               setFingerprintTarget({

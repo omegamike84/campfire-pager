@@ -86,6 +86,13 @@ interface Props {
   onSwitchMetaRoute?: (accountKey: string, peerUserId: string) => void;
   onDownloadAttachment?: (meta: AttachmentMeta) => void;
   onJumpToSearchHit?: (hit: SearchHit) => void;
+  retentionMode?: "archive" | "disappearing" | "delete_on_delivery";
+  disappearingTtlSeconds?: number | null;
+  canDeleteOnDelivery?: boolean;
+  onChangeRetention?: (
+    mode: "archive" | "disappearing" | "delete_on_delivery",
+    ttlSeconds: number | null,
+  ) => void;
 }
 
 function renderAstNodes(nodes: FormatNode[], customEmojis: Map<string, string>, keyPrefix: string): ComponentChildren {
@@ -321,6 +328,49 @@ export function ChatView(props: Props) {
           )}
         </div>
         <div class="chat-actions">
+          {props.conversation.kind === "dm" && props.onChangeRetention && (
+            <label
+              class="row-start retention-control"
+              title={
+                props.canDeleteOnDelivery
+                  ? "Choose how long new messages stay on the server. After delivery removes server copies once delivered to your devices and theirs; your device keeps its local copy."
+                  : "Choose how long new messages stay on the server."
+              }
+            >
+              <span class="small muted">History</span>
+              <select
+                class="presence-select"
+                aria-label="Message history"
+                value={
+                  props.retentionMode === "delete_on_delivery"
+                    ? "delete_on_delivery"
+                    : props.disappearingTtlSeconds
+                      ? String(props.disappearingTtlSeconds)
+                      : "archive"
+                }
+                onChange={(e) => {
+                  const raw = (e.target as HTMLSelectElement).value;
+                  if (raw === "archive") {
+                    props.onChangeRetention?.("archive", null);
+                  } else if (raw === "delete_on_delivery") {
+                    props.onChangeRetention?.("delete_on_delivery", null);
+                  } else {
+                    props.onChangeRetention?.("disappearing", Number(raw));
+                  }
+                }}
+              >
+                <option value="archive">Keep</option>
+                {(props.canDeleteOnDelivery || props.retentionMode === "delete_on_delivery") && (
+                  <option value="delete_on_delivery">After delivery</option>
+                )}
+                <option value="300">5m</option>
+                <option value="3600">1h</option>
+                <option value="86400">24h</option>
+                <option value="604800">7d</option>
+                <option value="2592000">30d</option>
+              </select>
+            </label>
+          )}
           <button class={searchOpen ? "icon-btn active" : "icon-btn"} title="Search cached history" aria-label="Search cached history" onClick={() => setSearchOpen(!searchOpen)}>
             <IconSearch />
           </button>
@@ -434,9 +484,13 @@ export function ChatView(props: Props) {
                   <span class={isSelf ? "msg-author self" : "msg-author"}>{m.author_name}</span>
                   <span class="msg-time">{new Date(m.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
                   {m.edited_at && <span class="msg-time">(edited)</span>}
-                  <span class={m.verified ? "msg-verified" : "msg-unverified"}>
-                    {m.verified ? "✓ PQ" : "⚠ unverified"}
-                  </span>
+                  {m.verified ? (
+                    <span class="msg-verified">✓ PQ</span>
+                  ) : props.conversation.kind === "dm" ? (
+                    <span class="msg-time" title="End-to-end encrypted">🔒</span>
+                  ) : (
+                    <span class="msg-unverified">⚠ unverified</span>
+                  )}
                 </div>
                 <div class="msg-body">
                   {renderAstNodes(ast, props.customEmojis, m.message_id)}

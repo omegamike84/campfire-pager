@@ -44,6 +44,7 @@ interface EncryptedAttachmentDto {
   nonce_b64: string;
   ciphertext_b64: string;
   sha384_hex: string;
+  pad_v?: number;
 }
 
 interface EncryptedP2pSignalDto {
@@ -311,12 +312,15 @@ export function createTauriCryptoProvider(): CampfireCryptoProvider {
         isPreview: Boolean(params.isPreview),
         fileKeyB64: params.fileKey ? b64Encode(params.fileKey) : null,
         nonceB64: params.nonce ? b64Encode(params.nonce) : null,
+        pad: params.pad ?? false,
+        maxPlaintextBytes: params.maxPlaintextBytes ?? null,
       });
       return {
         fileKey: b64Decode(res.file_key_b64),
         nonce: b64Decode(res.nonce_b64),
         ciphertext: b64Decode(res.ciphertext_b64),
         sha384Hex: res.sha384_hex,
+        padV: res.pad_v ?? 0,
       };
     },
     async decryptAttachmentBlob(params) {
@@ -329,6 +333,8 @@ export function createTauriCryptoProvider(): CampfireCryptoProvider {
           nonceB64: b64Encode(params.nonce),
           isPreview: Boolean(params.isPreview),
           expectedSha384Hex: params.expectedSha384Hex ?? null,
+          padV: params.padV ?? 0,
+          maxPlaintextBytes: params.maxPlaintextBytes ?? null,
         }),
       );
     },

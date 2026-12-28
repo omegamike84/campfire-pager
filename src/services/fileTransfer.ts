@@ -84,6 +84,7 @@ export class AttachmentCache {
       channelId,
       attachmentId,
       isPreview: false,
+      pad: true,
     });
     const uploaded = await acc.client.uploadAttachment(
       channelId,
@@ -94,6 +95,7 @@ export class AttachmentCache {
     let previewId: string | null = null;
     let previewNonceB64: string | null = null;
     let previewSha: string | null = null;
+    let previewPadV: number | undefined;
     const previewBytes = await createStrippedPreview(file);
     if (previewBytes) {
       const pid = randomUuid();
@@ -103,11 +105,13 @@ export class AttachmentCache {
         attachmentId: pid,
         fileKey: enc.fileKey,
         isPreview: true,
+        pad: true,
       });
       await acc.client.uploadAttachment(channelId, pEnc.ciphertext, pid);
       previewId = pid;
       previewNonceB64 = b64Encode(pEnc.nonce);
       previewSha = pEnc.sha384Hex;
+      previewPadV = pEnc.padV ?? 1;
     }
 
     const meta: AttachmentMeta = {
@@ -121,6 +125,8 @@ export class AttachmentCache {
       preview_attachment_id: previewId,
       preview_nonce_b64: previewNonceB64,
       preview_sha384_hex: previewSha,
+      pad_v: enc.padV ?? 1,
+      ...(previewPadV !== undefined ? { preview_pad_v: previewPadV } : {}),
     };
     enc.fileKey.fill(0);
     return { suggestP2p: false, meta };
@@ -142,6 +148,7 @@ export class AttachmentCache {
         nonce: b64Decode(meta.nonce_b64),
         isPreview: false,
         expectedSha384Hex: meta.sha384_hex,
+        padV: meta.pad_v ?? 0,
       });
       if (plain.byteLength <= MAX_ATTACHMENT_CACHE_BYTES) {
         while (this.blobBytes + plain.byteLength > MAX_ATTACHMENT_CACHE_BYTES && this.blobs.size > 0) {
@@ -182,6 +189,7 @@ export class AttachmentCache {
         nonce: b64Decode(meta.preview_nonce_b64),
         isPreview: true,
         expectedSha384Hex: meta.preview_sha384_hex ?? undefined,
+        padV: meta.preview_pad_v ?? 0,
       });
       const mime = isAllowedImageMagic(plain);
       if (!mime) return null;

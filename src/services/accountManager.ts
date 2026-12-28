@@ -45,6 +45,7 @@ export interface AccountRuntimeState {
   channels: Channel[];
   readStates: Map<string, ReadState>;
   missingHistoricalKeysNotice: boolean;
+  capabilities: string[];
 }
 
 export type ManagerEvent =
@@ -166,6 +167,7 @@ export class AccountManager {
         channels: [],
         readStates: new Map(),
         missingHistoricalKeysNotice: false,
+        capabilities: [],
       };
       this.accounts.set(row.accountKey, state);
       if (row.enabled) {
@@ -243,6 +245,7 @@ export class AccountManager {
       channels: [],
       readStates: new Map(),
       missingHistoricalKeysNotice: Boolean(options.missingHistoricalKeys),
+      capabilities: [],
     };
     this.accounts.set(accountKey, state);
     this.emit({ type: "accounts_changed" });
@@ -355,6 +358,7 @@ export class AccountManager {
       acc.payload.server_name = info.community_name || acc.payload.server_name;
       acc.payload.home_domain = info.home_domain || acc.payload.home_domain;
       acc.payload.server_sig_fingerprint = info.server_sig_fingerprint_sha384;
+      acc.capabilities = Array.isArray(info.capabilities) ? [...info.capabilities] : [];
 
       await this.refreshDirectoryState(accountKey, { deferCekUnwrap: true });
       this.openWebSocket(accountKey);
@@ -733,7 +737,10 @@ export class AccountManager {
           const count = await acc.client.fetchAndUnwrapEnvelopes(channelId, 1);
           unwrappedNewCek = count > 0;
         }
-        const dec = await acc.client.decryptMessagePayload(payload);
+        const is1to1 = this.isDirect1to1Dm(accountKey, channelId);
+        const dec = await acc.client.decryptMessagePayload(payload, {
+          allowDeniable1to1: is1to1,
+        });
         const envBody =
           typeof dec.envelope.body === "string" ? dec.envelope.body : "";
         const authorName =
@@ -759,6 +766,12 @@ export class AccountManager {
         if (unwrappedNewCek) {
           await this.persistAccount(accountKey);
         }
+        await this.ackDmMessagesIfNeeded(
+          accountKey,
+          channelId,
+          [dec.id],
+          Boolean(dec.requires_delivery_ack || payload.requires_delivery_ack),
+        );
 
         // Bump unread counters if not sent by self
         if (dec.author_id !== acc.payload.user_id) {
@@ -842,6 +855,41 @@ export class AccountManager {
         channelId: String(payload.channel_id ?? ""),
         messageId: String(payload.message_id ?? payload.id ?? ""),
       });
+      return;
+    }
+
+    if (type === "messages_expired") {
+      const channelId = String(payload.channel_id ?? "");
+      const ids = Array.isArray(payload.message_ids) ? payload.message_ids : [];
+      for (const rawId of ids) {
+        const messageId = String(rawId ?? "");
+        if (channelId && messageId) {
+          this.emit({ type: "message_deleted", accountKey, channelId, messageId });
+        }
+      }
+      return;
+    }
+
+    if (type === "dm_server_purged") {
+      // Phase 16.5: Delete-on-Delivery purged the queued copy on the server.
+      // NEVER delete from local cache — user keeps their decrypted local history.
+      return;
+    }
+
+    if (type === "retention_updated") {
+      const channelId = String(payload.channel_id ?? "").toLowerCase();
+      const dm = acc.dms.find((d) => d.channel_id.toLowerCase() === channelId);
+      if (dm) {
+        const ttl = payload.disappearing_ttl_seconds;
+        dm.disappearing_ttl_seconds =
+          typeof ttl === "number" && Number.isInteger(ttl) ? ttl : null;
+        if (typeof payload.retention_mode === "string" && payload.retention_mode) {
+          dm.retention_mode = payload.retention_mode;
+        } else {
+          dm.retention_mode = dm.disappearing_ttl_seconds !== null ? "disappearing" : "archive";
+        }
+        this.emit({ type: "accounts_changed" });
+      }
       return;
     }
 
@@ -929,6 +977,78 @@ export class AccountManager {
       }
     }
     await this.persistAccount(accountKey);
+    this.emit({ type: "accounts_changed" });
+  }
+
+  isDirect1to1Dm(accountKey: string, channelId: string): boolean {
+    const acc = this.accounts.get(accountKey);
+    if (!acc) return false;
+    const norm = channelId.trim().toLowerCase();
+    const dm = acc.dms.find(
+      (d) => d.channel_id.toLowerCase() === norm || d.dm_id.toLowerCase() === norm,
+    );
+    return Boolean(dm && !dm.is_group);
+  }
+
+  supportsDeniableDm(accountKey: string): boolean {
+    const acc = this.accounts.get(accountKey);
+    if (!acc) return false;
+    return acc.capabilities.includes("deniable_dm_v1");
+  }
+
+  supportsDeleteOnDelivery(accountKey: string): boolean {
+    const acc = this.accounts.get(accountKey);
+    if (!acc) return false;
+    return acc.capabilities.includes("dm_delete_on_delivery");
+  }
+
+  async ackDmMessagesIfNeeded(
+    accountKey: string,
+    channelId: string,
+    messageIds: string[],
+    forceAck = false,
+  ): Promise<void> {
+    const acc = this.accounts.get(accountKey);
+    if (!acc || messageIds.length === 0) return;
+    const norm = channelId.trim().toLowerCase();
+    const dm = acc.dms.find(
+      (d) => d.channel_id.toLowerCase() === norm || d.dm_id.toLowerCase() === norm,
+    );
+    if (!dm || dm.is_group) return;
+    if (!forceAck && dm.retention_mode !== "delete_on_delivery") return;
+    const unique = [...new Set(messageIds.map((m) => m.trim().toLowerCase()).filter(Boolean))];
+    for (let i = 0; i < unique.length; i += 100) {
+      const chunk = unique.slice(i, i + 100);
+      await acc.client.ackDmMessages(dm.dm_id, chunk).catch(() => {});
+    }
+  }
+
+  async setDmRetention(
+    accountKey: string,
+    dmId: string,
+    mode: "archive" | "disappearing" | "delete_on_delivery",
+    ttlSeconds: number | null,
+  ): Promise<void> {
+    const acc = this.accounts.get(accountKey);
+    if (!acc) throw new Error("Account disconnected");
+    const res = await acc.client.setDmRetention(
+      dmId,
+      mode === "disappearing" ? ttlSeconds : null,
+      mode,
+    );
+    const dm = acc.dms.find(
+      (d) => d.dm_id.toLowerCase() === dmId.toLowerCase() || d.channel_id.toLowerCase() === dmId.toLowerCase(),
+    );
+    if (dm) {
+      dm.retention_mode =
+        typeof res.retention_mode === "string" && res.retention_mode ? res.retention_mode : mode;
+      dm.disappearing_ttl_seconds =
+        res.disappearing_ttl_seconds === undefined
+          ? mode === "disappearing"
+            ? ttlSeconds
+            : null
+          : res.disappearing_ttl_seconds;
+    }
     this.emit({ type: "accounts_changed" });
   }
 

@@ -83,6 +83,165 @@ const P2P_FLAG_DATA: u8 = 0;
 const P2P_FLAG_FINAL: u8 = 1;
 const P2P_CHUNK_HEADER_LEN: usize = 13;
 
+// Phase 16.5 — cf_pad_v1 bucketed ciphertext padding
+pub const CF_PAD_MAGIC: &[u8; 4] = b"CFP1";
+pub const CF_PAD_HEADER_LEN: usize = 8;
+pub const CF_PAD_VERSION: u8 = 1;
+pub const MESSAGE_PAD_BUCKETS: [usize; 9] = [
+    256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65520,
+];
+pub const MAX_MESSAGE_PAD_PLAINTEXT: usize = 65520 - CF_PAD_HEADER_LEN;
+pub const ATTACHMENT_SMALL_BUCKETS: [usize; 3] = [4096, 16384, 65536];
+pub const ATTACHMENT_BLOCK_SIZE: usize = 65536;
+
+pub fn has_cf_pad_magic(data: &[u8]) -> bool {
+    data.len() >= CF_PAD_MAGIC.len() && &data[..4] == CF_PAD_MAGIC
+}
+
+pub fn select_message_pad_bucket(payload_len: usize) -> Result<usize, String> {
+    let needed = CF_PAD_HEADER_LEN
+        .checked_add(payload_len)
+        .ok_or_else(|| "Message payload length overflow".to_string())?;
+    for bucket in MESSAGE_PAD_BUCKETS {
+        if needed <= bucket {
+            return Ok(bucket);
+        }
+    }
+    Err(format!(
+        "Message payload ({payload_len} B) exceeds cf_pad_v1 max plaintext ({MAX_MESSAGE_PAD_PLAINTEXT} B)"
+    ))
+}
+
+pub fn pad_message_payload(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let bucket = select_message_pad_bucket(raw.len())?;
+    let mut out = vec![0u8; bucket];
+    out[..4].copy_from_slice(CF_PAD_MAGIC);
+    out[4..8].copy_from_slice(&(raw.len() as u32).to_be_bytes());
+    out[8..8 + raw.len()].copy_from_slice(raw);
+    Ok(out)
+}
+
+pub fn unpad_message_payload(data: &[u8]) -> Result<Vec<u8>, String> {
+    if !has_cf_pad_magic(data) {
+        return Ok(data.to_vec());
+    }
+    if data.len() < CF_PAD_HEADER_LEN {
+        return Err("Truncated cf_pad_v1 message header".into());
+    }
+    if !MESSAGE_PAD_BUCKETS.contains(&data.len()) {
+        return Err(format!("Invalid cf_pad_v1 message bucket size: {}", data.len()));
+    }
+    let payload_len = u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize;
+    if CF_PAD_HEADER_LEN.saturating_add(payload_len) > data.len() {
+        return Err(format!(
+            "cf_pad_v1 message payload_len ({payload_len}) exceeds bucket ({})",
+            data.len()
+        ));
+    }
+    let expected = select_message_pad_bucket(payload_len)?;
+    if data.len() != expected {
+        return Err(format!(
+            "Non-minimal cf_pad_v1 message bucket: got {}, expected {expected}",
+            data.len()
+        ));
+    }
+    let mut pad_or: u8 = 0;
+    for b in &data[CF_PAD_HEADER_LEN + payload_len..] {
+        pad_or |= *b;
+    }
+    if pad_or != 0 {
+        return Err("Non-zero padding byte detected in cf_pad_v1 message".into());
+    }
+    Ok(data[CF_PAD_HEADER_LEN..CF_PAD_HEADER_LEN + payload_len].to_vec())
+}
+
+pub fn select_attachment_pad_bucket(
+    payload_len: usize,
+    max_plaintext_bytes: Option<usize>,
+) -> Result<usize, String> {
+    let needed = CF_PAD_HEADER_LEN
+        .checked_add(payload_len)
+        .ok_or_else(|| "Attachment payload length overflow".to_string())?;
+    if let Some(max_pt) = max_plaintext_bytes {
+        if max_pt < CF_PAD_HEADER_LEN {
+            return Err(format!("Invalid max_plaintext_bytes: {max_pt}"));
+        }
+        if needed > max_pt {
+            return Err(format!(
+                "Attachment payload ({payload_len} B + 8 B header) exceeds max_plaintext_bytes ({max_pt})"
+            ));
+        }
+    }
+    let mut bucket = None;
+    for small in ATTACHMENT_SMALL_BUCKETS {
+        if needed <= small {
+            bucket = Some(small);
+            break;
+        }
+    }
+    let mut resolved = match bucket {
+        Some(b) => b,
+        None => {
+            let blocks = needed.div_ceil(ATTACHMENT_BLOCK_SIZE);
+            blocks
+                .checked_mul(ATTACHMENT_BLOCK_SIZE)
+                .ok_or_else(|| "Attachment bucket overflow".to_string())?
+        }
+    };
+    if let Some(max_pt) = max_plaintext_bytes {
+        if resolved > max_pt {
+            resolved = max_pt;
+        }
+    }
+    Ok(resolved)
+}
+
+pub fn pad_attachment_payload(
+    raw: &[u8],
+    max_plaintext_bytes: Option<usize>,
+) -> Result<Vec<u8>, String> {
+    let bucket = select_attachment_pad_bucket(raw.len(), max_plaintext_bytes)?;
+    let mut out = vec![0u8; bucket];
+    out[..4].copy_from_slice(CF_PAD_MAGIC);
+    out[4..8].copy_from_slice(&(raw.len() as u32).to_be_bytes());
+    out[8..8 + raw.len()].copy_from_slice(raw);
+    Ok(out)
+}
+
+pub fn unpad_attachment_payload(
+    data: &[u8],
+    max_plaintext_bytes: Option<usize>,
+) -> Result<Vec<u8>, String> {
+    if data.len() < CF_PAD_HEADER_LEN {
+        return Err("Truncated cf_pad_v1 attachment header".into());
+    }
+    if !bool::from(data[..4].ct_eq(CF_PAD_MAGIC)) {
+        return Err("Invalid cf_pad_v1 attachment magic".into());
+    }
+    let payload_len = u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize;
+    if CF_PAD_HEADER_LEN.saturating_add(payload_len) > data.len() {
+        return Err(format!(
+            "cf_pad_v1 attachment payload_len ({payload_len}) exceeds frame ({})",
+            data.len()
+        ));
+    }
+    let expected = select_attachment_pad_bucket(payload_len, max_plaintext_bytes)?;
+    if data.len() != expected {
+        return Err(format!(
+            "Non-minimal cf_pad_v1 attachment bucket: got {}, expected {expected}",
+            data.len()
+        ));
+    }
+    let mut pad_or: u8 = 0;
+    for b in &data[CF_PAD_HEADER_LEN + payload_len..] {
+        pad_or |= *b;
+    }
+    if pad_or != 0 {
+        return Err("Non-zero padding byte detected in cf_pad_v1 attachment".into());
+    }
+    Ok(data[CF_PAD_HEADER_LEN..CF_PAD_HEADER_LEN + payload_len].to_vec())
+}
+
 type HmacSha384 = Hmac<Sha384>;
 
 fn b64_enc(data: &[u8]) -> String {
@@ -624,6 +783,7 @@ pub struct EncryptedAttachmentDto {
     pub nonce_b64: String,
     pub ciphertext_b64: String,
     pub sha384_hex: String,
+    pub pad_v: u8,
 }
 
 #[derive(Serialize)]
@@ -1160,6 +1320,7 @@ pub fn pqc_derive_mek(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn pqc_encrypt_attachment_blob(
     window: tauri::WebviewWindow,
     plaintext_b64: String,
@@ -1168,6 +1329,8 @@ pub async fn pqc_encrypt_attachment_blob(
     is_preview: bool,
     file_key_b64: Option<String>,
     nonce_b64: Option<String>,
+    pad: Option<bool>,
+    max_plaintext_bytes: Option<usize>,
 ) -> Result<EncryptedAttachmentDto, String> {
     crate::require_main_window(&window)?;
     tokio::task::spawn_blocking(move || {
@@ -1181,13 +1344,20 @@ pub async fn pqc_encrypt_attachment_blob(
         };
         let aad = build_attachment_aad(&channel_id, &attachment_id, is_preview)?;
         let plaintext = b64_dec_secret(&plaintext_b64, MAX_PQC_BLOB_BYTES)?;
-        let ct = aead_encrypt(&fkey, &nonce, &plaintext, &aad)?;
         let sha_hex = hex::encode(sha384_bytes(&plaintext));
+        let use_pad = pad.unwrap_or(false);
+        let to_encrypt = if use_pad {
+            Zeroizing::new(pad_attachment_payload(&plaintext, max_plaintext_bytes)?)
+        } else {
+            plaintext
+        };
+        let ct = aead_encrypt(&fkey, &nonce, &to_encrypt, &aad)?;
         Ok(EncryptedAttachmentDto {
             file_key_b64: b64_enc(&fkey),
             nonce_b64: b64_enc(&nonce),
             ciphertext_b64: b64_enc(&ct),
             sha384_hex: sha_hex,
+            pad_v: if use_pad { CF_PAD_VERSION } else { 0 },
         })
     })
     .await
@@ -1205,14 +1375,25 @@ pub async fn pqc_decrypt_attachment_blob(
     nonce_b64: String,
     is_preview: bool,
     expected_sha384_hex: Option<String>,
+    pad_v: Option<u8>,
+    max_plaintext_bytes: Option<usize>,
 ) -> Result<String, String> {
     crate::require_main_window(&window)?;
     tokio::task::spawn_blocking(move || {
+        let pv = pad_v.unwrap_or(0);
+        if pv != 0 && pv != CF_PAD_VERSION {
+            return Err(format!("Unsupported attachment pad_v: {pv}"));
+        }
         let ct = b64_dec_capped(&ciphertext_b64, MAX_PQC_BLOB_BYTES)?;
         let aad = build_attachment_aad(&channel_id, &attachment_id, is_preview)?;
         let fkey = b64_dec_secret(&file_key_b64, 64)?;
         let nonce = b64_dec_capped(&nonce_b64, 64)?;
-        let pt = Zeroizing::new(aead_decrypt(&fkey, &nonce, &ct, &aad)?);
+        let dec = Zeroizing::new(aead_decrypt(&fkey, &nonce, &ct, &aad)?);
+        let pt = if pv == CF_PAD_VERSION {
+            Zeroizing::new(unpad_attachment_payload(&dec, max_plaintext_bytes)?)
+        } else {
+            dec
+        };
         if let Some(exp) = expected_sha384_hex {
             let got = hex::encode(sha384_bytes(&pt));
             if !bool::from(got.as_bytes().ct_eq(exp.trim().to_lowercase().as_bytes())) {
@@ -1731,5 +1912,109 @@ mod tests {
         let a_ct = aead_encrypt(&a_key, &a_nonce, &a_pt, &a_aad).unwrap();
         assert_eq!(hex::encode(&a_ct), att["ciphertext_with_tag_hex"].as_str().unwrap());
         assert_eq!(hex::encode(sha384_bytes(&a_pt)), att["expected_sha384_hex"].as_str().unwrap());
+    }
+
+    #[test]
+    fn test_pqc_privacy_v1_vectors_byte_for_byte() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../campfire-sdk/vectors/pqc_privacy_v1_vectors.json"
+        );
+        let raw_json = std::fs::read_to_string(path).expect("read pqc_privacy_v1_vectors.json");
+        let v: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+        let c = &v["constants"];
+        assert_eq!(hex::encode(CF_PAD_MAGIC), c["cf_pad_magic_hex"].as_str().unwrap());
+        assert_eq!(CF_PAD_HEADER_LEN, c["cf_pad_header_len"].as_u64().unwrap() as usize);
+        assert_eq!(CF_PAD_VERSION, c["cf_pad_version"].as_u64().unwrap() as u8);
+        assert_eq!(MAX_MESSAGE_PAD_PLAINTEXT, c["max_message_pad_plaintext"].as_u64().unwrap() as usize);
+        assert_eq!(ATTACHMENT_BLOCK_SIZE, c["attachment_block_size"].as_u64().unwrap() as usize);
+
+        for case in v["message_pad_cases"].as_array().unwrap() {
+            let raw = if let Some(h) = case["raw_hex"].as_str() {
+                hex::decode(h).unwrap()
+            } else {
+                vec![b'm'; case["raw_len"].as_u64().unwrap() as usize]
+            };
+            let padded = pad_message_payload(&raw).unwrap();
+            assert_eq!(padded.len(), case["bucket_len"].as_u64().unwrap() as usize);
+            assert_eq!(hex::encode(sha384_bytes(&raw)), case["raw_sha384"].as_str().unwrap());
+            assert_eq!(hex::encode(sha384_bytes(&padded)), case["padded_sha384"].as_str().unwrap());
+            if let Some(exp_hex) = case["padded_hex"].as_str() {
+                assert_eq!(hex::encode(&padded), exp_hex);
+            }
+            assert_eq!(unpad_message_payload(&padded).unwrap(), raw);
+        }
+        assert!(pad_message_payload(&vec![b'm'; MAX_MESSAGE_PAD_PLAINTEXT + 1]).is_err());
+
+        let legacy = hex::decode(v["legacy_passthrough_hex"].as_str().unwrap()).unwrap();
+        assert_eq!(unpad_message_payload(&legacy).unwrap(), legacy);
+
+        for bad in v["malformed_message_pad_cases"].as_array().unwrap() {
+            let bytes = hex::decode(bad["hex"].as_str().unwrap()).unwrap();
+            assert!(
+                unpad_message_payload(&bytes).is_err(),
+                "expected rejection for malformed case {}",
+                bad["label"]
+            );
+        }
+
+        for case in v["attachment_pad_cases"].as_array().unwrap() {
+            let label = case["label"].as_str().unwrap();
+            let raw_len = case["raw_len"].as_u64().unwrap() as usize;
+            let fill = match label {
+                "empty" => 0u8,
+                "exact_4096" => b'A',
+                "spill_16384" => b'B',
+                "exact_65536" => b'C',
+                "spill_131072" => b'D',
+                "clamped_max" => b'E',
+                other => panic!("unexpected attachment case {other}"),
+            };
+            let raw = vec![fill; raw_len];
+            let max_pt = case["max_plaintext_bytes"].as_u64().map(|n| n as usize);
+            let padded = pad_attachment_payload(&raw, max_pt).unwrap();
+            assert_eq!(padded.len(), case["bucket_len"].as_u64().unwrap() as usize);
+            assert_eq!(hex::encode(sha384_bytes(&raw)), case["raw_sha384"].as_str().unwrap());
+            assert_eq!(hex::encode(sha384_bytes(&padded)), case["padded_sha384"].as_str().unwrap());
+            assert_eq!(unpad_attachment_payload(&padded, max_pt).unwrap(), raw);
+        }
+
+        let rt = &v["attachment_pad_roundtrip"];
+        let rt_raw = hex::decode(rt["raw_hex"].as_str().unwrap()).unwrap();
+        let rt_key = hex::decode(rt["file_key_hex"].as_str().unwrap()).unwrap();
+        let rt_nonce = hex::decode(rt["nonce_hex"].as_str().unwrap()).unwrap();
+        let rt_aad = build_attachment_aad(
+            rt["channel_id"].as_str().unwrap(),
+            rt["attachment_id"].as_str().unwrap(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(std::str::from_utf8(&rt_aad).unwrap(), rt["aad_utf8"].as_str().unwrap());
+        let rt_padded = pad_attachment_payload(&rt_raw, None).unwrap();
+        let rt_ct = aead_encrypt(&rt_key, &rt_nonce, &rt_padded, &rt_aad).unwrap();
+        assert_eq!(hex::encode(&rt_ct), rt["ciphertext_hex"].as_str().unwrap());
+        assert_eq!(hex::encode(sha384_bytes(&rt_raw)), rt["raw_sha384"].as_str().unwrap());
+        let rt_dec = aead_decrypt(&rt_key, &rt_nonce, &rt_ct, &rt_aad).unwrap();
+        assert_eq!(unpad_attachment_payload(&rt_dec, None).unwrap(), rt_raw);
+
+        let dm = &v["deniable_dm_envelope"];
+        let cek = hex::decode(dm["cek_hex"].as_str().unwrap()).unwrap();
+        let dm_nonce = hex::decode(dm["nonce_hex"].as_str().unwrap()).unwrap();
+        let dm_aad = build_message_aad(
+            dm["channel_id"].as_str().unwrap(),
+            dm["message_id"].as_str().unwrap(),
+            dm["author_id"].as_str().unwrap(),
+            dm["epoch"].as_u64().unwrap(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(std::str::from_utf8(&dm_aad).unwrap(), dm["aad_utf8"].as_str().unwrap());
+        let dm_kobj = derive_obj_key(&cek, &dm_nonce, dm["message_id"].as_str().unwrap()).unwrap();
+        let dm_raw = dm["raw_plaintext_utf8"].as_str().unwrap().as_bytes();
+        let dm_padded = pad_message_payload(dm_raw).unwrap();
+        let dm_ct = aead_encrypt(&dm_kobj, &dm_nonce, &dm_padded, &dm_aad).unwrap();
+        assert_eq!(hex::encode(&dm_ct), dm["ciphertext_hex"].as_str().unwrap());
+        let dm_dec = aead_decrypt(&dm_kobj, &dm_nonce, &dm_ct, &dm_aad).unwrap();
+        assert_eq!(unpad_message_payload(&dm_dec).unwrap(), dm_raw);
     }
 }

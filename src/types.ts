@@ -170,6 +170,8 @@ export interface AttachmentMeta {
   preview_attachment_id?: string | null;
   preview_nonce_b64?: string | null;
   preview_sha384_hex?: string | null;
+  pad_v?: number;
+  preview_pad_v?: number;
 }
 
 export interface MessageBodyData {
