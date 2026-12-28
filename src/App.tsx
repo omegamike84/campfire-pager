@@ -193,6 +193,7 @@ export function App() {
       const hasCreateEncodedStreams =
         typeof (globalThis as any).RTCRtpSender?.prototype?.createEncodedStreams === "function";
       const livekitE2eeSupported = hasRtpScriptTransform || hasCreateEncodedStreams;
+      const hasGetDisplayMedia = Boolean(navigator.mediaDevices?.getDisplayMedia);
       let rssKb = 0;
       try {
         rssKb = await invoke<number>("get_process_rss_kb");
@@ -205,6 +206,7 @@ export function App() {
             hasRtpScriptTransform,
             hasCreateEncodedStreams,
             livekitE2eeSupported,
+            hasGetDisplayMedia,
             rssKb,
             userAgent: navigator.userAgent,
           }),

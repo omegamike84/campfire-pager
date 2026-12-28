@@ -483,9 +483,22 @@ dependencies = [
 name = "campfire-pager"
 version = "0.1.0"
 dependencies = [
+ "campfire-tauri-core",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-notification",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "campfire-tauri-core"
+version = "0.1.0"
+dependencies = [
  "aes-gcm",
  "argon2",
  "base64 0.22.1",
+ "core-graphics",
  "ed25519-dalek",
  "fips203",
  "fips204",
@@ -506,14 +519,15 @@ dependencies = [
  "sha2 0.10.9",
  "subtle",
  "tauri",
- "tauri-build",
- "tauri-plugin-notification",
  "tokio",
  "tokio-tungstenite",
  "url",
  "uuid",
  "webpki-roots 0.26.11",
+ "windows-sys 0.59.0",
+ "x11-dl",
  "x25519-dalek",
+ "zbus 5.19.0",
  "zeroize",
 ]
 
@@ -4440,8 +4454,10 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
+ "tracing",
  "windows-link 0.101.0",
 ]
 
@@ -5663,6 +5679,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_repr",
+ "tokio",
  "tracing",
  "uds_windows",
  "uuid",

@@ -1,18 +1,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod audio;
-mod autostart;
-mod net;
-mod pqc;
-mod proxy;
-mod store;
 mod tray;
 mod windows;
 
+pub(crate) use campfire_tauri_core::require_main_window;
+use campfire_tauri_core::{
+    audio, autostart, hotkeys, install_pq_tls_provider, net, pqc, proxy, store,
+};
+use autostart::{AutostartConfig, AutostartState};
+use hotkeys::HotkeyState;
 use net::NetState;
 use proxy::ProxyState;
 use std::sync::atomic::Ordering;
-use store::StoreState;
+use store::{StoreConfig, StoreState};
 use tauri::webview::{PermissionKind, PermissionResponse};
 use tauri::{Manager, WindowEvent};
 use tray::TrayState;
@@ -36,13 +36,6 @@ fn get_process_rss_kb() -> u64 {
     0
 }
 
-pub(crate) fn require_main_window(window: &tauri::WebviewWindow) -> Result<(), String> {
-    if window.label() != "main" {
-        return Err("Command restricted to main window".into());
-    }
-    Ok(())
-}
-
 #[tauri::command]
 fn report_smoke_check(app: tauri::AppHandle, json_report: String) {
     if std::env::var("CAMPFIRE_PAGER_SMOKE_CHECK").as_deref() == Ok("1") {
@@ -53,7 +46,7 @@ fn report_smoke_check(app: tauri::AppHandle, json_report: String) {
 
 fn main() {
     // Prefer post-quantum hybrid TLS 1.3 (X25519MLKEM768) via aws-lc-rs.
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    install_pq_tls_provider();
     tauri::Builder::default()
         .on_permission_request(|webview, kind| {
             if webview.label() == "main" {
@@ -71,11 +64,15 @@ fn main() {
         .manage(NetState::default())
         .manage(ProxyState::default())
         .manage(StoreState::default())
+        .manage(AutostartState::new(AutostartConfig::pager()))
+        .manage(HotkeyState::default())
         .manage(TrayState::default())
         .manage(windows::WindowLayoutState::default())
         .setup(|app| {
             let store_state = app.state::<StoreState>();
-            if let Err(err) = store::init_store_for_app(app.handle(), &store_state) {
+            if let Err(err) =
+                store::init_store_for_app_with_config(app.handle(), &store_state, StoreConfig::pager())
+            {
                 eprintln!("Campfire Pager store init error: {err}");
             }
             let tray_state = app.state::<TrayState>();
@@ -137,6 +134,8 @@ fn main() {
             pqc::pqc_decrypt_message,
             pqc::pqc_sign_message,
             pqc::pqc_verify_message_signature,
+            pqc::pqc_batch_verify_messages,
+            pqc::pqc_verify_migration_cert,
             pqc::pqc_derive_mek,
             pqc::pqc_encrypt_attachment_blob,
             pqc::pqc_decrypt_attachment_blob,
@@ -148,10 +147,12 @@ fn main() {
             pqc::pqc_decrypt_device_label,
             pqc::pqc_encode_p2p_chunk,
             pqc::pqc_decode_p2p_chunk,
-            // PQ-TLS HTTP & WS Bridge
+            // PQ-TLS HTTP, Streaming Attachments & WS Bridge
             net::net_register_origin,
             net::net_set_server_ca_pem,
             net::net_http_request,
+            net::net_encrypt_and_upload_attachment,
+            net::net_download_and_decrypt_attachment,
             net::net_ws_connect,
             net::net_ws_send,
             net::net_ws_close,
@@ -196,6 +197,10 @@ fn main() {
             // Cross-Platform Launch at Startup
             autostart::autostart_is_enabled,
             autostart::autostart_set_enabled,
+            // Cross-Platform Global Hotkeys (PTT / Mute)
+            hotkeys::hotkeys_get_status,
+            hotkeys::hotkeys_configure,
+            hotkeys::hotkeys_stop,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Campfire Pager");

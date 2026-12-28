@@ -296,6 +296,23 @@ export function createTauriCryptoProvider(): CampfireCryptoProvider {
         sigB64: b64Encode(signature),
       });
     },
+    async batchVerifyMessageSignatures(items) {
+      if (items.length === 0) return [];
+      const MAX_BATCH = 256;
+      const out: boolean[] = [];
+      for (let i = 0; i < items.length; i += MAX_BATCH) {
+        const chunk = items.slice(i, i + MAX_BATCH).map((it) => ({
+          pub_b64: b64Encode(it.ikSigPub),
+          aad_b64: b64Encode(it.aad),
+          nonce_b64: b64Encode(it.nonce),
+          ciphertext_b64: b64Encode(it.ciphertext),
+          sig_b64: b64Encode(it.signature),
+        }));
+        const res = await invoke<boolean[]>("pqc_batch_verify_messages", { items: chunk });
+        out.push(...res);
+      }
+      return out;
+    },
     async deriveMek(cek, channelId, epoch) {
       return b64Decode(
         await invoke<string>("pqc_derive_mek", {
@@ -513,6 +530,112 @@ export function createTauriFetch(): typeof fetch {
       headers: dto.headers,
     });
   }) as typeof fetch;
+}
+
+interface StreamedUploadResultDto {
+  attachment_id: string;
+  file_key_b64: string;
+  nonce_b64: string;
+  sha384_hex: string;
+  pad_v: number;
+  status: number;
+  server_body: string;
+}
+
+export interface StreamedUploadParams {
+  url: string;
+  authHeader?: string;
+  channelId: string;
+  attachmentId: string;
+  isPreview?: boolean;
+  fileKey?: Uint8Array;
+  pad?: boolean;
+  maxPlaintextBytes?: number;
+  plaintext: Uint8Array;
+}
+
+export interface StreamedUploadResult {
+  attachmentId: string;
+  fileKey: Uint8Array;
+  nonce: Uint8Array;
+  sha384Hex: string;
+  padV: number;
+  status: number;
+  serverBody: string;
+}
+
+export interface StreamedDownloadParams {
+  url: string;
+  authHeader?: string;
+  channelId: string;
+  attachmentId: string;
+  fileKeyB64: string;
+  nonceB64: string;
+  isPreview?: boolean;
+  expectedSha384Hex?: string;
+  padV?: number;
+  maxPlaintextBytes?: number;
+  maxResponseBytes?: number;
+  timeoutMs?: number;
+}
+
+/** Zero-Base64 binary IPC upload: encrypts raw bytes in Rust and streams over PQ-TLS 1.3. */
+export async function streamEncryptAndUploadAttachment(
+  params: StreamedUploadParams,
+): Promise<StreamedUploadResult> {
+  const headers: Record<string, string> = {
+    "x-cf-url": params.url,
+    "x-cf-channel-id": params.channelId,
+    "x-cf-attachment-id": params.attachmentId,
+    "x-cf-is-preview": params.isPreview ? "1" : "0",
+    "x-cf-pad": params.pad === false ? "0" : "1",
+  };
+  if (params.authHeader) {
+    headers["x-cf-auth"] = params.authHeader;
+  }
+  if (params.fileKey) {
+    headers["x-cf-file-key-b64"] = b64Encode(params.fileKey);
+  }
+  if (params.maxPlaintextBytes !== undefined) {
+    headers["x-cf-max-plaintext-bytes"] = String(params.maxPlaintextBytes);
+  }
+  const dto = await invoke<StreamedUploadResultDto>(
+    "net_encrypt_and_upload_attachment",
+    params.plaintext,
+    { headers },
+  );
+  return {
+    attachmentId: dto.attachment_id,
+    fileKey: b64Decode(dto.file_key_b64),
+    nonce: b64Decode(dto.nonce_b64),
+    sha384Hex: dto.sha384_hex,
+    padV: dto.pad_v,
+    status: dto.status,
+    serverBody: dto.server_body,
+  };
+}
+
+/** Zero-Base64 binary IPC download: fetches over PQ-TLS 1.3, decrypts/unpads/verifies in Rust. */
+export async function streamDownloadAndDecryptAttachment(
+  params: StreamedDownloadParams,
+): Promise<Uint8Array> {
+  const buf = await invoke<ArrayBuffer>("net_download_and_decrypt_attachment", {
+    params: {
+      url: params.url,
+      auth_header: params.authHeader ?? null,
+      channel_id: params.channelId,
+      attachment_id: params.attachmentId,
+      file_key_b64: params.fileKeyB64,
+      nonce_b64: params.nonceB64,
+      is_preview: Boolean(params.isPreview),
+      expected_sha384_hex: params.expectedSha384Hex ?? null,
+      pad_v: params.padV ?? 0,
+      max_plaintext_bytes: params.maxPlaintextBytes ?? null,
+      max_response_bytes: params.maxResponseBytes ?? null,
+      timeout_ms: params.timeoutMs ?? null,
+    },
+  });
+  return new Uint8Array(buf);
 }
 
 export function createTauriWsFactory(): WsFactory {
