@@ -218,24 +218,26 @@ export function App() {
       try {
         const [st, loadedPrefs, osAutostart] = await Promise.all([
           storeStatus(),
-          storeLoadPreferences(),
+          storeLoadPreferences().catch(() => null),
           invoke<boolean>("autostart_is_enabled").catch(() => null),
         ]);
         if (!alive) return;
-        const effectivePrefs =
-          typeof osAutostart === "boolean" && osAutostart !== loadedPrefs.launch_at_startup
-            ? { ...loadedPrefs, launch_at_startup: osAutostart }
-            : loadedPrefs;
-        prefsLoadedRef.current = true;
-        setPrefs(effectivePrefs);
-        setKeystore(st);
-        if (effectivePrefs.start_minimized) {
-          void invoke<boolean>("tray_hide_main").then((hidden) => {
-            if (!hidden) {
-              void import("@tauri-apps/api/window").then((m) => m.getCurrentWindow().minimize()).catch(() => {});
-            }
-          }).catch(() => {});
+        if (loadedPrefs) {
+          const effectivePrefs =
+            typeof osAutostart === "boolean" && osAutostart !== loadedPrefs.launch_at_startup
+              ? { ...loadedPrefs, launch_at_startup: osAutostart }
+              : loadedPrefs;
+          prefsLoadedRef.current = true;
+          setPrefs(effectivePrefs);
+          if (effectivePrefs.start_minimized) {
+            void invoke<boolean>("tray_hide_main").then((hidden) => {
+              if (!hidden) {
+                void import("@tauri-apps/api/window").then((m) => m.getCurrentWindow().minimize()).catch(() => {});
+              }
+            }).catch(() => {});
+          }
         }
+        setKeystore(st);
       } catch (err) {
         if (!alive) return;
         flashToast(`Keystore init error: ${String(err)}`);
@@ -608,10 +610,36 @@ export function App() {
       }),
     );
 
+    let alive = true;
     void (async () => {
+      if (!prefsLoadedRef.current) {
+        const [loadedPrefs, osAutostart] = await Promise.all([
+          storeLoadPreferences().catch(() => null),
+          invoke<boolean>("autostart_is_enabled").catch(() => null),
+        ]);
+        if (!alive) return;
+        if (loadedPrefs) {
+          const effectivePrefs =
+            typeof osAutostart === "boolean" && osAutostart !== loadedPrefs.launch_at_startup
+              ? { ...loadedPrefs, launch_at_startup: osAutostart }
+              : loadedPrefs;
+          prefsLoadedRef.current = true;
+          prefsRef.current = effectivePrefs;
+          setPrefs(effectivePrefs);
+          if (effectivePrefs.start_minimized) {
+            void invoke<boolean>("tray_hide_main").then((hidden) => {
+              if (!hidden) {
+                void import("@tauri-apps/api/window").then((m) => m.getCurrentWindow().minimize()).catch(() => {});
+              }
+            }).catch(() => {});
+          }
+        }
+      }
       const mcs = await storeListMetaContacts();
+      if (!alive) return;
       setMetaContacts(mcs);
       await manager.initialize(prefsRef.current.global_presence, prefsRef.current.sync_global_presence);
+      if (!alive) return;
       setAccounts(manager.getAccounts());
       if (manager.getAccounts().length === 0) {
         setShowOnboarding(true);
@@ -927,6 +955,7 @@ export function App() {
     ).then((fn) => unsubs.push(fn));
 
     return () => {
+      alive = false;
       for (const u of unsubs) u();
     };
   }, [keystore?.unlocked]);
