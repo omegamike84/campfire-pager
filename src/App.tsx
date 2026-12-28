@@ -766,6 +766,7 @@ export function App() {
       popoutConvsRef.current.add(`${accountKey}::${channelId}`);
       const acc = manager.getAccount(accountKey);
       if (acc) {
+        const dm = acc.dms.find((d) => d.channel_id === channelId);
         const emojiMap = emojiCache.getServerMap(accountKey);
         void emit("popout-meta", {
           accountKey,
@@ -774,12 +775,81 @@ export function App() {
           customEmojis: Object.fromEntries(emojiMap.entries()),
           attachmentPreviews: Object.fromEntries(attachmentPreviewsRef.current.entries()),
         });
+        void emit("popout-conv-meta", {
+          accountKey,
+          channelId,
+          peerUserId: dm && !dm.is_group ? dm.peer_id : undefined,
+          retentionMode: dm?.retention_mode ?? "archive",
+          disappearingTtlSeconds: dm?.disappearing_ttl_seconds ?? null,
+          canDeleteOnDelivery:
+            Boolean(dm && !dm.is_group) &&
+            (manager.supportsDeleteOnDelivery(accountKey) || dm?.retention_mode === "delete_on_delivery"),
+        }).catch(() => {});
+        void emit("popout-conv-meta", {
+          accountKey,
+          channelId,
+          peerUserId: dm && !dm.is_group ? dm.peer_id : undefined,
+          retentionMode: dm?.retention_mode ?? "archive",
+          disappearingTtlSeconds: dm?.disappearing_ttl_seconds ?? null,
+          canDeleteOnDelivery:
+            Boolean(dm && !dm.is_group) &&
+            (manager.supportsDeleteOnDelivery(accountKey) || dm?.retention_mode === "delete_on_delivery"),
+        }).catch(() => {});
         const existingMeta = historyMetaRef.current.get(`${accountKey}::${channelId}`);
         if (existingMeta) {
           void emit("popout-history-meta", { accountKey, channelId, meta: existingMeta }).catch(() => {});
         }
         void syncRemoteHistory(accountKey, channelId);
       }
+    }).then((fn) => unsubs.push(fn));
+
+    void listen<{
+      accountKey: string;
+      channelId: string;
+      mode: "archive" | "disappearing" | "delete_on_delivery";
+      ttl: number | null;
+    }>("popout-change-retention", (ev) => {
+      const acc = manager.getAccount(ev.payload.accountKey);
+      if (!acc) return;
+      const dm = acc.dms.find((d) => d.channel_id === ev.payload.channelId);
+      if (!dm || dm.is_group) return;
+      void manager
+        .setDmRetention(ev.payload.accountKey, dm.dm_id, ev.payload.mode, ev.payload.ttl)
+        .then(() => {
+          void emit("popout-conv-meta", {
+            accountKey: ev.payload.accountKey,
+            channelId: ev.payload.channelId,
+            peerUserId: dm.peer_id,
+            retentionMode: dm.retention_mode ?? ev.payload.mode,
+            disappearingTtlSeconds: dm.disappearing_ttl_seconds ?? ev.payload.ttl,
+            canDeleteOnDelivery:
+              manager.supportsDeleteOnDelivery(ev.payload.accountKey) ||
+              dm.retention_mode === "delete_on_delivery",
+          }).catch(() => {});
+        })
+        .catch(() => flashToast("Could not update message history setting."));
+    }).then((fn) => unsubs.push(fn));
+
+    void listen<{ accountKey: string; channelId: string; peerUserId: string; peerName: string }>(
+      "popout-verify-fingerprint",
+      (ev) => {
+        void invoke("tray_show_main").catch(() => {});
+        setFingerprintTarget({
+          accountKey: ev.payload.accountKey,
+          peerUserId: ev.payload.peerUserId,
+          peerName: ev.payload.peerName,
+          channelId: ev.payload.channelId,
+        });
+      },
+    ).then((fn) => unsubs.push(fn));
+
+    void listen<{ accountKey: string; channelId: string }>("popout-manage-group", (ev) => {
+      const acc = manager.getAccount(ev.payload.accountKey);
+      if (!acc) return;
+      const dm = acc.dms.find((d) => d.channel_id === ev.payload.channelId);
+      if (!dm) return;
+      void invoke("tray_show_main").catch(() => {});
+      setGroupDmModal({ open: true, existing: { accountKey: ev.payload.accountKey, dm } });
     }).then((fn) => unsubs.push(fn));
 
     void listen<{ accountKey: string; channelId: string }>("popout-load-older", (ev) => {
@@ -1306,11 +1376,25 @@ export function App() {
         {fileInputEl}
         {statusBannersAndMedia}
         {openConvs.length > 0 && (
-          <div class="conv-tabs">
+          <div class="conv-tabs" role="tablist" aria-label="Open conversations">
             {openConvs.map((c) => {
               const key = `${c.accountKey}::${c.channelId}`;
+              const isActive = key === activeConvKey;
               return (
-                <div class={key === activeConvKey ? "conv-tab active" : "conv-tab"} key={key} onClick={() => setActiveConvKey(key)}>
+                <div
+                  class={isActive ? "conv-tab active" : "conv-tab"}
+                  key={key}
+                  role="tab"
+                  tabIndex={0}
+                  aria-selected={isActive}
+                  onClick={() => setActiveConvKey(key)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      setActiveConvKey(key);
+                    }
+                  }}
+                >
                   <span>{c.title}</span>
                   <button
                     class="conv-tab-close"
@@ -1584,7 +1668,7 @@ export function App() {
         <ContextMenu x={ctxMenu.x} y={ctxMenu.y} items={ctxMenu.items} onClose={() => setCtxMenu(null)} />
       )}
 
-      {toast && <div class="toast-bar">{toast}</div>}
+      {toast && <div class="toast-bar" role="status" aria-live="polite">{toast}</div>}
     </div>
   );
 }

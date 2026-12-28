@@ -455,7 +455,7 @@ export function ChatView(props: Props) {
             {props.historyMeta!.skippedCount} earlier message
             {props.historyMeta!.skippedCount === 1 ? "" : "s"} could not be decrypted on this device
             {props.historyMeta!.missingEpochs.length > 0
-              ? ` (missing key epoch${props.historyMeta!.missingEpochs.length === 1 ? "" : "s"} ${props.historyMeta!.missingEpochs.join(", ")} — sent before this device was linked).`
+              ? ` (missing encryption key${props.historyMeta!.missingEpochs.length === 1 ? "" : "s"} ${props.historyMeta!.missingEpochs.join(", ")} — sent before this device was linked).`
               : "."}
           </div>
         )}

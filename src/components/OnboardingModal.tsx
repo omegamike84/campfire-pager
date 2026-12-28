@@ -287,7 +287,7 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
           <div>
             <h2 class="panel-title">Add Campfire Server & Account</h2>
             <p class="muted small">
-              {step === "server" && "Step 1 of 2 — Discover server & verify PQ identity (TOFU)"}
+              {step === "server" && "Step 1 of 2 — Connect to server & verify identity"}
               {step === "auth" && `Step 2 of 2 — ${serverInfo?.community_name ?? normalizedUrl}`}
               {step === "backup" && "Save & verify your 24-word PQ Recovery Key"}
             </p>
@@ -361,7 +361,7 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
                       checked={tofuConfirmed}
                       onChange={(e) => setTofuConfirmed((e.target as HTMLInputElement).checked)}
                     />
-                    <span>I trust this server's SHA-384 Hybrid PQ identity fingerprint (TOFU pin).</span>
+                    <span>I trust this server's safety fingerprint.</span>
                   </label>
                 )}
                 <div class="row-end">
@@ -514,7 +514,7 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
               </button>
               <button class="btn btn-primary" type="submit" disabled={busy}>
                 {busy
-                  ? "Working (Argon2id + PQ)…"
+                  ? "Working…"
                   : mode === "login"
                     ? "Sign In"
                     : "Generate Recovery Key"}

@@ -270,6 +270,7 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         "
         PRAGMA journal_mode = WAL;
         PRAGMA foreign_keys = ON;
+        PRAGMA secure_delete = ON;
         CREATE TABLE IF NOT EXISTS accounts (
             account_key TEXT PRIMARY KEY,
             server_url TEXT NOT NULL,

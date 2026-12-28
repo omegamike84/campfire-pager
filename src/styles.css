@@ -764,7 +764,8 @@ button, input, select, textarea {
   padding: 2px;
 }
 
-.msg-row:hover .msg-hover-actions {
+.msg-row:hover .msg-hover-actions,
+.msg-row:focus-within .msg-hover-actions {
   display: flex;
 }
 

@@ -52,10 +52,8 @@ fn report_smoke_check(app: tauri::AppHandle, json_report: String) {
 }
 
 fn main() {
-    // Pure-Rust ring TLS provider avoids requiring CMake/NASM on cross-platform builds;
-    // application-layer E2EE uses pure-Rust FIPS 203 (ML-KEM-768) + FIPS 204 (ML-DSA-65).
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Prefer post-quantum hybrid TLS 1.3 (X25519MLKEM768) via aws-lc-rs.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     tauri::Builder::default()
         .on_permission_request(|webview, kind| {
             if webview.label() == "main" {

@@ -1076,7 +1076,17 @@ export class AccountManager {
     }
     for (const key of [...this.accounts.keys()]) {
       this.stopAccountTimersAndWs(key);
+      const acc = this.accounts.get(key);
+      if (acc) {
+        acc.client.zeroizeSecrets();
+        acc.payload.ik_sig_priv_b64 = "";
+        acc.payload.dk_kem_priv_b64 = "";
+        acc.payload.access_token = undefined;
+        acc.payload.refresh_token = undefined;
+        acc.payload.cek_keyring = {};
+      }
     }
+    this.accounts.clear();
   }
 }
 

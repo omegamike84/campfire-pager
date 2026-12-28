@@ -5,8 +5,88 @@ import type { AttachmentMeta } from "../types";
 
 const MAX_PREVIEW_DIM = 320;
 const MAX_DECODE_DIM = 4096;
+const MAX_IMAGE_PIXELS = 16_777_216;
 const MAX_PREVIEW_CACHE_BYTES = 16 * 1024 * 1024;
 const MAX_ATTACHMENT_CACHE_BYTES = 32 * 1024 * 1024;
+
+/** Parse PNG/JPEG/GIF/WebP header dimensions without decoding pixels (bomb guard). */
+function readImageHeaderDimensions(bytes: Uint8Array): { width: number; height: number } | null {
+  const len = bytes.byteLength;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, len);
+  // PNG IHDR
+  if (len >= 24 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    return { width: view.getUint32(16, false), height: view.getUint32(20, false) };
+  }
+  // GIF LSD
+  if (len >= 10 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) {
+    return { width: view.getUint16(6, true), height: view.getUint16(8, true) };
+  }
+  // JPEG SOF0..SOF3 / SOF5..SOF7 / SOF9..SOF11 / SOF13..SOF15
+  if (len >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let off = 2;
+    while (off + 9 < len) {
+      if (bytes[off] !== 0xff) {
+        off += 1;
+        continue;
+      }
+      const marker = bytes[off + 1];
+      if (marker === 0xff) {
+        off += 1;
+        continue;
+      }
+      if (marker === 0xd8 || marker === 0xd9 || (marker >= 0xd0 && marker <= 0xd7)) {
+        off += 2;
+        continue;
+      }
+      const segLen = view.getUint16(off + 2, false);
+      if (segLen < 2 || off + 2 + segLen > len) break;
+      if (
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf)
+      ) {
+        return { height: view.getUint16(off + 5, false), width: view.getUint16(off + 7, false) };
+      }
+      off += 2 + segLen;
+    }
+    return null;
+  }
+  // WebP VP8X / VP8 / VP8L
+  if (
+    len >= 30 &&
+    bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+    bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+  ) {
+    const chunk = String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15]);
+    if (chunk === "VP8X" && len >= 30) {
+      const w = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16));
+      const h = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16));
+      return { width: w, height: h };
+    }
+    if (chunk === "VP8L" && len >= 25 && bytes[20] === 0x2f) {
+      const b0 = bytes[21], b1 = bytes[22], b2 = bytes[23], b3 = bytes[24];
+      return {
+        width: 1 + (((b1 & 0x3f) << 8) | b0),
+        height: 1 + (((b3 & 0x0f) << 10) | (b2 << 2) | ((b1 & 0xc0) >> 6)),
+      };
+    }
+    if (chunk === "VP8 " && len >= 30 && bytes[23] === 0x9d && bytes[24] === 0x01 && bytes[25] === 0x2a) {
+      return {
+        width: view.getUint16(26, true) & 0x3fff,
+        height: view.getUint16(28, true) & 0x3fff,
+      };
+    }
+  }
+  return null;
+}
+
+function isSafeImageHeader(bytes: Uint8Array): boolean {
+  const dims = readImageHeaderDimensions(bytes);
+  if (!dims || dims.width < 1 || dims.height < 1) return false;
+  if (dims.width > MAX_DECODE_DIM || dims.height > MAX_DECODE_DIM) return false;
+  return dims.width * dims.height <= MAX_IMAGE_PIXELS;
+}
 
 function isAllowedImageMagic(bytes: Uint8Array): string | null {
   if (bytes.byteLength >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
@@ -26,13 +106,45 @@ function isAllowedImageMagic(bytes: Uint8Array): string | null {
 }
 
 /**
- * Re-encodes PNG/JPEG/WebP via an offscreen canvas to strip EXIF/GPS metadata
- * and produce a bounded <= 320px thumbnail preview.
+ * Re-encodes PNG/JPEG/WebP via an offscreen canvas to strip EXIF/GPS metadata.
+ * Always validates container header pixel dimensions BEFORE decoding.
  */
-async function createStrippedPreview(file: File): Promise<Uint8Array | null> {
-  if (!/^image\/(png|jpeg|webp)$/i.test(file.type)) return null;
+async function stripMainImageExif(file: File, raw: Uint8Array): Promise<Uint8Array> {
+  if (!/^image\/(png|jpeg|webp)$/i.test(file.type)) return raw;
+  if (!isSafeImageHeader(raw)) {
+    throw new Error("Image dimensions exceed safety limits or header is invalid.");
+  }
+  const bmp = await createImageBitmap(file);
   try {
-    const bmp = await createImageBitmap(file);
+    if (bmp.width > MAX_DECODE_DIM || bmp.height > MAX_DECODE_DIM || bmp.width * bmp.height > MAX_IMAGE_PIXELS) {
+      throw new Error("Image dimensions exceed safety limits.");
+    }
+    const canvas = document.createElement("canvas");
+    canvas.width = bmp.width;
+    canvas.height = bmp.height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return raw;
+    ctx.drawImage(bmp, 0, 0);
+    const outMime = /^image\/png$/i.test(file.type)
+      ? "image/png"
+      : /^image\/webp$/i.test(file.type)
+        ? "image/webp"
+        : "image/jpeg";
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, outMime, outMime === "image/png" ? undefined : 0.92),
+    );
+    if (!blob) return raw;
+    return new Uint8Array(await blob.arrayBuffer());
+  } finally {
+    bmp.close();
+  }
+}
+
+async function createStrippedPreview(file: File, safeRaw: Uint8Array): Promise<Uint8Array | null> {
+  if (!/^image\/(png|jpeg|webp)$/i.test(file.type)) return null;
+  if (!isSafeImageHeader(safeRaw)) return null;
+  try {
+    const bmp = await createImageBitmap(new Blob([safeRaw.slice()], { type: file.type }));
     if (bmp.width > MAX_DECODE_DIM || bmp.height > MAX_DECODE_DIM) {
       bmp.close();
       return null;
@@ -77,7 +189,8 @@ export class AttachmentCache {
     if (file.size > cap) {
       return { suggestP2p: true };
     }
-    const raw = new Uint8Array(await file.arrayBuffer());
+    const rawOrig = new Uint8Array(await file.arrayBuffer());
+    const raw = await stripMainImageExif(file, rawOrig);
     const attachmentId = randomUuid();
     const enc = await acc.client.crypto.encryptAttachmentBlob({
       plaintext: raw,
@@ -96,7 +209,7 @@ export class AttachmentCache {
     let previewNonceB64: string | null = null;
     let previewSha: string | null = null;
     let previewPadV: number | undefined;
-    const previewBytes = await createStrippedPreview(file);
+    const previewBytes = await createStrippedPreview(file, raw);
     if (previewBytes) {
       const pid = randomUuid();
       const pEnc = await acc.client.crypto.encryptAttachmentBlob({
@@ -192,7 +305,7 @@ export class AttachmentCache {
         padV: meta.preview_pad_v ?? 0,
       });
       const mime = isAllowedImageMagic(plain);
-      if (!mime) return null;
+      if (!mime || !isSafeImageHeader(plain)) return null;
       // Encode small <=320px previews as data URLs so they can safely sync to pop-out windows.
       const url = `data:${mime};base64,${b64Encode(plain)}`;
       while (this.previewBytes + url.length > MAX_PREVIEW_CACHE_BYTES && this.previews.size > 0) {

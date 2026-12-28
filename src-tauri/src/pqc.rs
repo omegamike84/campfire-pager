@@ -337,13 +337,16 @@ pub fn aead_decrypt(key: &[u8], nonce: &[u8], ciphertext: &[u8], aad: &[u8]) -> 
 
 fn parse_mlkem_priv(raw: &[u8]) -> Result<ml_kem_768::DecapsKey, String> {
     if raw.len() == MLKEM768_PRIV_LEN {
-        let arr: [u8; MLKEM768_PRIV_LEN] = raw.try_into().map_err(|_| "bad mlkem priv len")?;
-        ml_kem_768::DecapsKey::try_from_bytes(arr)
+        let mut arr = Zeroizing::new([0u8; MLKEM768_PRIV_LEN]);
+        arr.copy_from_slice(raw);
+        ml_kem_768::DecapsKey::try_from_bytes(*arr)
             .map_err(|e| format!("Invalid ML-KEM-768 private key: {e}"))
     } else if raw.len() == MLKEM768_SEED_LEN {
-        let d: [u8; 32] = raw[..32].try_into().map_err(|_| "bad d seed")?;
-        let z: [u8; 32] = raw[32..64].try_into().map_err(|_| "bad z seed")?;
-        let (_, dk) = ml_kem_768::KG::keygen_from_seed(d, z);
+        let mut d = Zeroizing::new([0u8; 32]);
+        let mut z = Zeroizing::new([0u8; 32]);
+        d.copy_from_slice(&raw[..32]);
+        z.copy_from_slice(&raw[32..64]);
+        let (_, dk) = ml_kem_768::KG::keygen_from_seed(*d, *z);
         Ok(dk)
     } else {
         Err(format!("Invalid ML-KEM-768 private key length: {}", raw.len()))
@@ -371,8 +374,9 @@ pub fn kem_public_from_private(priv_bytes: &[u8]) -> Result<Vec<u8>, String> {
     if priv_bytes.len() != HYBRID_KEM_PRIV_LEN && priv_bytes.len() != HYBRID_KEM_SEED_PRIV_LEN {
         return Err(format!("Invalid hybrid KEM private key length: {}", priv_bytes.len()));
     }
-    let x_arr: [u8; 32] = priv_bytes[..32].try_into().map_err(|_| "bad x25519 priv")?;
-    let x_priv = X25519Secret::from(x_arr);
+    let mut x_arr = Zeroizing::new([0u8; 32]);
+    x_arr.copy_from_slice(&priv_bytes[..32]);
+    let x_priv = X25519Secret::from(*x_arr);
     let x_pub = X25519Public::from(&x_priv);
 
     let ml_pub: [u8; MLKEM768_PUB_LEN] = if priv_bytes.len() == HYBRID_KEM_PRIV_LEN {
@@ -455,8 +459,9 @@ pub fn kem_decapsulate(recipient_priv: &[u8], kem_ct: &[u8]) -> Result<Vec<u8>, 
         return Err(format!("Invalid hybrid KEM ciphertext length: {}", kem_ct.len()));
     }
     let recipient_pub = kem_public_from_private(recipient_priv)?;
-    let x_arr: [u8; 32] = recipient_priv[..32].try_into().map_err(|_| "bad x25519 priv")?;
-    let x_priv = X25519Secret::from(x_arr);
+    let mut x_arr = Zeroizing::new([0u8; 32]);
+    x_arr.copy_from_slice(&recipient_priv[..32]);
+    let x_priv = X25519Secret::from(*x_arr);
     let x_eph_arr: [u8; 32] = kem_ct[..32].try_into().map_err(|_| "bad x25519 eph")?;
     let x_eph = X25519Public::from(x_eph_arr);
     let x_ss = x_priv.diffie_hellman(&x_eph);
@@ -482,11 +487,13 @@ pub fn kem_decapsulate(recipient_priv: &[u8], kem_ct: &[u8]) -> Result<Vec<u8>, 
 
 fn parse_mldsa_priv(raw: &[u8]) -> Result<ml_dsa_65::PrivateKey, String> {
     if raw.len() == MLDSA65_PRIV_LEN {
-        let arr: [u8; MLDSA65_PRIV_LEN] = raw.try_into().map_err(|_| "bad mldsa priv len")?;
-        ml_dsa_65::PrivateKey::try_from_bytes(arr)
+        let mut arr = Zeroizing::new([0u8; MLDSA65_PRIV_LEN]);
+        arr.copy_from_slice(raw);
+        ml_dsa_65::PrivateKey::try_from_bytes(*arr)
             .map_err(|e| format!("Invalid ML-DSA-65 private key: {e}"))
     } else if raw.len() == MLDSA65_SEED_LEN {
-        let xi: [u8; 32] = raw.try_into().map_err(|_| "bad xi seed")?;
+        let mut xi = Zeroizing::new([0u8; 32]);
+        xi.copy_from_slice(raw);
         let (_, sk) = ml_dsa_65::KG::keygen_from_seed(&xi);
         Ok(sk)
     } else {
@@ -515,7 +522,8 @@ pub fn sig_public_from_private(priv_bytes: &[u8]) -> Result<Vec<u8>, String> {
     if priv_bytes.len() != HYBRID_SIG_PRIV_LEN && priv_bytes.len() != HYBRID_SIG_SEED_PRIV_LEN {
         return Err(format!("Invalid hybrid sig private key length: {}", priv_bytes.len()));
     }
-    let ed_arr: [u8; 32] = priv_bytes[..32].try_into().map_err(|_| "bad ed25519 priv")?;
+    let mut ed_arr = Zeroizing::new([0u8; 32]);
+    ed_arr.copy_from_slice(&priv_bytes[..32]);
     let ed_priv = SigningKey::from_bytes(&ed_arr);
     let ed_pub = ed_priv.verifying_key();
     let ml_priv = parse_mldsa_priv(&priv_bytes[32..])?;
@@ -535,7 +543,8 @@ pub fn hybrid_sign(priv_bytes: &[u8], domain: &[u8], message: &[u8]) -> Result<V
     framed.extend_from_slice(domain);
     framed.extend_from_slice(message);
 
-    let ed_arr: [u8; 32] = priv_bytes[..32].try_into().map_err(|_| "bad ed25519 priv")?;
+    let mut ed_arr = Zeroizing::new([0u8; 32]);
+    ed_arr.copy_from_slice(&priv_bytes[..32]);
     let ed_priv = SigningKey::from_bytes(&ed_arr);
     let ed_sig = ed_priv.sign(&framed);
 

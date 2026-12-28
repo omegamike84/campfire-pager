@@ -97,6 +97,23 @@ pub async fn proxy_start_wss(
     crate::require_main_window(&window)?;
     let target = validate_target_wss(&target_wss_url)?;
     let origin = origin_key_pub(&server_url)?;
+    let origin_parsed = Url::parse(&origin).map_err(|e| format!("Invalid origin URL: {e}"))?;
+    let target_host = target.host_str().unwrap_or("").to_ascii_lowercase();
+    let origin_host = origin_parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let target_origin_allowed = !target_host.is_empty() && target_host == origin_host;
+    if !target_origin_allowed {
+        let allowed = net.allowed_origins.lock().await;
+        let matches_registered = allowed.iter().any(|o| {
+            Url::parse(o)
+                .ok()
+                .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+                .as_deref()
+                == Some(target_host.as_str())
+        });
+        if !matches_registered {
+            return Err("Loopback WSS proxy target host is not pinned for this server".into());
+        }
+    }
     let ca_pem = net.get_ca_pem(&origin).await;
     if ca_pem.is_none() {
         return Err("Loopback WSS proxy is only enabled for servers with a custom CA PEM".into());
@@ -149,7 +166,13 @@ pub async fn proxy_start_wss(
                         }
                     }
                 };
-                let Ok(client_ws) = tokio_tungstenite::accept_hdr_async(stream, callback).await else {
+                let mut ws_cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+                ws_cfg.max_message_size = Some(1024 * 1024);
+                ws_cfg.max_frame_size = Some(1024 * 1024);
+                let Ok(client_ws) =
+                    tokio_tungstenite::accept_hdr_async_with_config(stream, callback, Some(ws_cfg))
+                        .await
+                else {
                     return;
                 };
                 let Some(upstream_target) = upstream_url else {
@@ -157,7 +180,7 @@ pub async fn proxy_start_wss(
                 };
                 let Ok((upstream_ws, _)) = tokio_tungstenite::connect_async_tls_with_config(
                     upstream_target.to_string(),
-                    None,
+                    Some(ws_cfg),
                     false,
                     Some(conn),
                 )

@@ -18,6 +18,10 @@ export function PopoutApp() {
   const [customEmojis, setCustomEmojis] = useState<Map<string, string>>(new Map());
   const [attachmentPreviews, setAttachmentPreviews] = useState<Map<string, string>>(new Map());
   const [historyMeta, setHistoryMeta] = useState<HistoryPageMeta | undefined>(undefined);
+  const [peerUserId, setPeerUserId] = useState<string | undefined>(undefined);
+  const [retentionMode, setRetentionMode] = useState<"archive" | "disappearing" | "delete_on_delivery">("archive");
+  const [disappearingTtlSeconds, setDisappearingTtlSeconds] = useState<number | null>(null);
+  const [canDeleteOnDelivery, setCanDeleteOnDelivery] = useState(false);
   const themeModeRef = useRef<PagerPreferences["theme_mode"]>("system");
   const uiScaleRef = useRef<number>(1.15);
   const pendingActionsRef = useRef<
@@ -146,6 +150,28 @@ export function PopoutApp() {
       },
     ).then((fn) => unsubs.push(fn));
 
+    void listen<{
+      accountKey: string;
+      channelId: string;
+      peerUserId?: string;
+      retentionMode?: "archive" | "disappearing" | "delete_on_delivery";
+      disappearingTtlSeconds?: number | null;
+      canDeleteOnDelivery?: boolean;
+    }>(
+      "popout-conv-meta",
+      (ev) => {
+        if (ev.payload.accountKey !== accountKey || ev.payload.channelId !== channelId) return;
+        setPeerUserId(ev.payload.peerUserId);
+        if (ev.payload.retentionMode) setRetentionMode(ev.payload.retentionMode);
+        if (ev.payload.disappearingTtlSeconds !== undefined) {
+          setDisappearingTtlSeconds(ev.payload.disappearingTtlSeconds);
+        }
+        if (ev.payload.canDeleteOnDelivery !== undefined) {
+          setCanDeleteOnDelivery(ev.payload.canDeleteOnDelivery);
+        }
+      },
+    ).then((fn) => unsubs.push(fn));
+
     void listen<{ requestId: string; ok: boolean; error?: string }>(
       "popout-action-result",
       (ev) => {
@@ -178,6 +204,7 @@ export function PopoutApp() {
     kind,
     title,
     serverName,
+    ...(peerUserId ? { peerUserId } : {}),
   };
 
   return (
@@ -189,6 +216,35 @@ export function PopoutApp() {
         customEmojis={customEmojis}
         attachmentPreviews={attachmentPreviews}
         historyMeta={historyMeta}
+        retentionMode={retentionMode}
+        disappearingTtlSeconds={disappearingTtlSeconds}
+        canDeleteOnDelivery={canDeleteOnDelivery}
+        onChangeRetention={
+          kind === "dm"
+            ? (mode, ttl) => {
+                void emit("popout-change-retention", { accountKey, channelId, mode, ttl });
+              }
+            : undefined
+        }
+        onVerifyFingerprint={
+          peerUserId
+            ? () => {
+                void emit("popout-verify-fingerprint", {
+                  accountKey,
+                  channelId,
+                  peerUserId,
+                  peerName: title,
+                });
+              }
+            : undefined
+        }
+        onManageGroup={
+          kind === "group_dm"
+            ? () => {
+                void emit("popout-manage-group", { accountKey, channelId });
+              }
+            : undefined
+        }
         isPopout
         onLoadOlderRemote={async () => {
           await emit("popout-load-older", { accountKey, channelId });

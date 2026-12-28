@@ -52,7 +52,7 @@ export function UnlockScreen({ status, onUnlocked }: Props) {
         <p class="muted small">
           {isSetup
             ? status.keyring_available
-              ? "Encrypt your local PQ device keys, tokens, and rolling message cache with Argon2id + AES-256-GCM."
+              ? "Protect your saved accounts, device keys, and message cache with a local master passphrase."
               : "No OS keyring daemon detected. Create a local master passphrase to encrypt your accounts and messages safely on disk."
             : "Enter your local master passphrase to unlock your saved Campfire accounts."}
         </p>
@@ -84,7 +84,7 @@ export function UnlockScreen({ status, onUnlocked }: Props) {
           </label>
         )}
         <button class="btn btn-primary" type="submit" disabled={busy}>
-          {busy ? "Deriving key (Argon2id)…" : isSetup ? "Set Up & Unlock" : "Unlock"}
+          {busy ? "Unlocking…" : isSetup ? "Set Up & Unlock" : "Unlock"}
         </button>
       </form>
     </div>

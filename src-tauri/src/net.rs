@@ -26,7 +26,7 @@ pub struct NetState {
     http_clients: Mutex<HashMap<String, reqwest::Client>>,
     ws_senders: Arc<Mutex<HashMap<String, mpsc::Sender<WsCommand>>>>,
     ca_pems: Mutex<HashMap<String, String>>,
-    allowed_origins: Mutex<HashSet<String>>,
+    pub(crate) allowed_origins: Mutex<HashSet<String>>,
 }
 
 enum WsCommand {
@@ -123,12 +123,10 @@ fn build_rustls_client_config(ca_pem: Option<&str>) -> Result<rustls::ClientConf
                 .map_err(|e| format!("Failed adding custom CA cert: {e}"))?;
         }
     }
-    // Pure-Rust ring TLS provider avoids requiring CMake/NASM on cross-platform builds;
-    // application-layer E2EE uses pure-Rust FIPS 203 (ML-KEM-768) + FIPS 204 (ML-DSA-65).
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    // Prefer post-quantum hybrid TLS 1.3 (X25519MLKEM768) via aws-lc-rs and forbid TLS 1.2.
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     Ok(rustls::ClientConfig::builder_with_provider(provider)
-    .with_safe_default_protocol_versions()
+    .with_protocol_versions(&[&rustls::version::TLS13])
     .map_err(|e| format!("TLS config error: {e}"))?
     .with_root_certificates(roots)
     .with_no_client_auth())
@@ -136,14 +134,50 @@ fn build_rustls_client_config(ca_pem: Option<&str>) -> Result<rustls::ClientConf
 
 fn is_blocked_metadata_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => v4.is_link_local(), // blocks 169.254.0.0/16 incl. 169.254.169.254
+        IpAddr::V4(v4) => {
+            v4.is_link_local() || v4.is_multicast() || v4.is_unspecified()
+        }
         IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped() {
-                return mapped.is_link_local();
+                return mapped.is_link_local() || mapped.is_multicast() || mapped.is_unspecified();
             }
-            let seg0 = v6.segments()[0];
-            (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
+            let segs = v6.segments();
+            // fe80::/10 link-local or fd00:ec2::254 AWS IPv6 metadata
+            (segs[0] & 0xffc0) == 0xfe80
+                || v6.is_multicast()
+                || v6.is_unspecified()
+                || v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
         }
+    }
+}
+
+struct SafeDnsResolver;
+
+impl reqwest::dns::Resolve for SafeDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            let mut safe = Vec::new();
+            for addr in addrs {
+                if is_blocked_metadata_ip(addr.ip()) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "Resolved IP is in a blocked link-local/metadata range",
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+                safe.push(addr);
+            }
+            if safe.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "No safe IP addresses resolved",
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            Ok(Box::new(safe.into_iter()) as reqwest::dns::Addrs)
+        })
     }
 }
 
@@ -192,15 +226,12 @@ impl NetState {
             return Ok(c.clone());
         }
         let ca_pem = self.ca_pems.lock().await.get(origin).cloned();
-        let mut builder = reqwest::Client::builder()
-            .use_rustls_tls()
-            .timeout(Duration::from_secs(30));
-        if let Some(pem) = ca_pem {
-            let cert = reqwest::Certificate::from_pem(pem.as_bytes())
-                .map_err(|e| format!("Invalid custom CA PEM: {e}"))?;
-            builder = builder.add_root_certificate(cert);
-        }
-        let client = builder
+        let tls_cfg = build_rustls_client_config(ca_pem.as_deref())?;
+        let client = reqwest::Client::builder()
+            .use_preconfigured_tls(tls_cfg)
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(SafeDnsResolver))
+            .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| format!("Failed creating HTTP client: {e}"))?;
         clients.insert(origin.to_string(), client.clone());
