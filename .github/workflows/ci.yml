@@ -58,4 +58,4 @@ jobs:
         run: npm run build
 
       - name: Run Rust unit & PQ vector tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
