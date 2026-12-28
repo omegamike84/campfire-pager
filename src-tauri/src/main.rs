@@ -5,7 +5,7 @@ mod windows;
 
 pub(crate) use campfire_tauri_core::require_main_window;
 use campfire_tauri_core::{
-    audio, autostart, hotkeys, install_pq_tls_provider, net, pqc, proxy, store,
+    audio, autostart, hotkeys, install_pq_tls_provider, media, net, pqc, proxy, store,
 };
 use autostart::{AutostartConfig, AutostartState};
 use hotkeys::HotkeyState;
@@ -67,6 +67,7 @@ fn main() {
         .manage(PopoutScopeState::default())
         .manage(AutostartState::new(AutostartConfig::pager()))
         .manage(HotkeyState::default())
+        .manage(media::NativeMediaState::default())
         .manage(TrayState::default())
         .manage(windows::WindowLayoutState::default())
         .setup(|app| {
@@ -88,13 +89,23 @@ fn main() {
                 }
                 return;
             }
-            if let WindowEvent::CloseRequested { api, .. } = event {
+            if matches!(event, WindowEvent::Destroyed) {
+                window
+                    .app_handle()
+                    .state::<media::NativeMediaState>()
+                    .stop_all();
+            } else if let WindowEvent::CloseRequested { api, .. } = event {
                 let tray_state = window.app_handle().state::<TrayState>();
                 if tray_state.available.load(Ordering::Relaxed)
                     && tray_state.close_to_tray.load(Ordering::Relaxed)
                 {
                     api.prevent_close();
                     let _ = window.hide();
+                } else {
+                    window
+                        .app_handle()
+                        .state::<media::NativeMediaState>()
+                        .stop_all();
                 }
             } else if matches!(event, WindowEvent::Resized(_) | WindowEvent::Focused(false)) {
                 let tray_state = window.app_handle().state::<TrayState>();
@@ -199,6 +210,17 @@ fn main() {
             // Native Linux Audio Output Detection & Routing
             audio::media_list_output_devices,
             audio::media_apply_output_device,
+            // Native Media Bridge (liblivekit_ffi probe, app audio loopback, capture sources)
+            media::media_native_capabilities,
+            media::media_list_audio_apps,
+            media::media_start_app_audio_capture,
+            media::media_stop_app_audio_capture,
+            media::media_list_capture_sources,
+            media::media_native_connect,
+            media::media_native_disconnect,
+            media::media_native_update_sframe_key,
+            media::media_native_set_mic,
+            media::media_native_set_cam,
             // Cross-Platform Launch at Startup
             autostart::autostart_is_enabled,
             autostart::autostart_set_enabled,
