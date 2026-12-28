@@ -86,6 +86,39 @@ fn parse_and_rewrite_proxy_uri(
     Ok(upstream)
 }
 
+fn normalized_origin_tuple(url: &Url) -> Option<(String, String, u16)> {
+    let scheme = match url.scheme().to_ascii_lowercase().as_str() {
+        "wss" | "https" => "https".to_string(),
+        "ws" | "http" => "http".to_string(),
+        _ => return None,
+    };
+    let host = url.host_str()?.to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let port = url.port_or_known_default()?;
+    Some((scheme, host, port))
+}
+
+fn is_target_origin_allowed<'a, I>(target: &Url, origin: &Url, allowed_origins: I) -> bool
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let Some(target_tuple) = normalized_origin_tuple(target) else {
+        return false;
+    };
+    if normalized_origin_tuple(origin).as_ref() == Some(&target_tuple) {
+        return true;
+    }
+    allowed_origins.into_iter().any(|o| {
+        Url::parse(o)
+            .ok()
+            .and_then(|u| normalized_origin_tuple(&u))
+            .as_ref()
+            == Some(&target_tuple)
+    })
+}
+
 #[tauri::command]
 pub async fn proxy_start_wss(
     window: tauri::WebviewWindow,
@@ -98,21 +131,12 @@ pub async fn proxy_start_wss(
     let target = validate_target_wss(&target_wss_url)?;
     let origin = origin_key_pub(&server_url)?;
     let origin_parsed = Url::parse(&origin).map_err(|e| format!("Invalid origin URL: {e}"))?;
-    let target_host = target.host_str().unwrap_or("").to_ascii_lowercase();
-    let origin_host = origin_parsed.host_str().unwrap_or("").to_ascii_lowercase();
-    let target_origin_allowed = !target_host.is_empty() && target_host == origin_host;
-    if !target_origin_allowed {
+    let origin_allowed = {
         let allowed = net.allowed_origins.lock().await;
-        let matches_registered = allowed.iter().any(|o| {
-            Url::parse(o)
-                .ok()
-                .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
-                .as_deref()
-                == Some(target_host.as_str())
-        });
-        if !matches_registered {
-            return Err("Loopback WSS proxy target host is not pinned for this server".into());
-        }
+        is_target_origin_allowed(&target, &origin_parsed, allowed.iter().map(String::as_str))
+    };
+    if !origin_allowed {
+        return Err("Loopback WSS proxy target origin is not pinned for this server".into());
     }
     let ca_pem = net.get_ca_pem(&origin).await;
     if ca_pem.is_none() {
@@ -268,5 +292,66 @@ mod tests {
         assert!(parse_and_rewrite_proxy_uri("/wrong/rtc?x=1", tok, &base).is_err());
         assert!(parse_and_rewrite_proxy_uri("/rtc?x=1", tok, &base).is_err());
         assert!(parse_and_rewrite_proxy_uri(&format!("/{tok}extra/rtc"), tok, &base).is_err());
+    }
+
+    #[test]
+    fn target_origin_requires_exact_scheme_host_and_port() {
+        let origin = Url::parse("https://campfire.local").unwrap();
+        let allowed = ["https://lk.local:7880"];
+
+        // Matches parent origin (default port 443, wss<->https)
+        assert!(is_target_origin_allowed(
+            &Url::parse("wss://campfire.local/rtc").unwrap(),
+            &origin,
+            allowed,
+        ));
+        assert!(is_target_origin_allowed(
+            &Url::parse("wss://CAMPFIRE.LOCAL:443/rtc").unwrap(),
+            &origin,
+            allowed,
+        ));
+
+        // Matches registered allowed origin on exact scheme/host/port
+        assert!(is_target_origin_allowed(
+            &Url::parse("wss://lk.local:7880/rtc").unwrap(),
+            &origin,
+            allowed,
+        ));
+
+        // Rejects cross-port on same host (both parent origin and registered origin)
+        assert!(!is_target_origin_allowed(
+            &Url::parse("wss://campfire.local:7880/rtc").unwrap(),
+            &origin,
+            allowed,
+        ));
+        assert!(!is_target_origin_allowed(
+            &Url::parse("wss://lk.local:8443/rtc").unwrap(),
+            &origin,
+            allowed,
+        ));
+        assert!(!is_target_origin_allowed(
+            &Url::parse("wss://lk.local/rtc").unwrap(),
+            &origin,
+            allowed,
+        ));
+
+        // Rejects scheme downgrade (ws vs https)
+        assert!(!is_target_origin_allowed(
+            &Url::parse("ws://lk.local:7880/rtc").unwrap(),
+            &origin,
+            allowed,
+        ));
+        assert!(!is_target_origin_allowed(
+            &Url::parse("ws://campfire.local:443/rtc").unwrap(),
+            &origin,
+            allowed,
+        ));
+
+        // Rejects unregistered host
+        assert!(!is_target_origin_allowed(
+            &Url::parse("wss://evil.local:7880/rtc").unwrap(),
+            &origin,
+            allowed,
+        ));
     }
 }

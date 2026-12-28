@@ -559,15 +559,14 @@ export function App() {
       ? { ...inMem }
       : (await storeListMessages(accountKey, channelId, 500)).find((m) => m.message_id === messageId);
     const epoch = target?.epoch ?? acc.client.getLatestChannelCek(channelId)?.epoch ?? 1;
-    const deniable = manager.shouldSendDeniableDm(accountKey, channelId);
+    // Static-CEK edits must stay signed (no ratchet edit encryption).
     await acc.client.editMessage(channelId, messageId, { v: 1, kind: "text", body }, epoch, {
-      deniable,
+      deniable: false,
     });
     if (target) {
       target.body_json = JSON.stringify({ v: 1, kind: "text", body });
       target.search_text = body;
       target.edited_at = new Date().toISOString();
-      target.verified = deniable ? false : target.verified;
       await storeUpsertMessages([target]);
       upsertMessageInMemory(target);
     }
@@ -776,16 +775,6 @@ export function App() {
           customEmojis: Object.fromEntries(emojiMap.entries()),
           attachmentPreviews: Object.fromEntries(attachmentPreviewsRef.current.entries()),
         });
-        void emit("popout-conv-meta", {
-          accountKey,
-          channelId,
-          peerUserId: dm && !dm.is_group ? dm.peer_id : undefined,
-          retentionMode: dm?.retention_mode ?? "archive",
-          disappearingTtlSeconds: dm?.disappearing_ttl_seconds ?? null,
-          canDeleteOnDelivery:
-            Boolean(dm && !dm.is_group) &&
-            (manager.supportsDeleteOnDelivery(accountKey) || dm?.retention_mode === "delete_on_delivery"),
-        }).catch(() => {});
         void emit("popout-conv-meta", {
           accountKey,
           channelId,
@@ -1386,23 +1375,22 @@ export function App() {
                 <div
                   class={isActive ? "conv-tab active" : "conv-tab"}
                   key={key}
-                  role="tab"
-                  tabIndex={0}
-                  aria-selected={isActive}
-                  onClick={() => setActiveConvKey(key)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      setActiveConvKey(key);
-                    }
-                  }}
+                  role="presentation"
                 >
-                  <span>{c.title}</span>
                   <button
+                    type="button"
+                    class="conv-tab-btn"
+                    role="tab"
+                    aria-selected={isActive}
+                    onClick={() => setActiveConvKey(key)}
+                  >
+                    {c.title}
+                  </button>
+                  <button
+                    type="button"
                     class="conv-tab-close"
                     aria-label={`Close ${c.title}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
+                    onClick={() => {
                       const next = openConvs.filter((x) => `${x.accountKey}::${x.channelId}` !== key);
                       setOpenConvs(next);
                       if (activeConvKey === key) {

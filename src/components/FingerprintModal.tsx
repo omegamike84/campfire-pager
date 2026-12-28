@@ -79,7 +79,7 @@ export function FingerprintModal({ acc, peerUserId, peerName, channelId, onClose
         <div class="modal-header">
           <div>
             <h2 class="panel-title">Verify Safety Code — {peerName}</h2>
-            <p class="small muted">Compare these 96-character safety codes out-of-band with {peerName} to confirm no one is intercepting your chat.</p>
+            <p class="small muted">Compare these 96-character safety codes directly (in person, by phone, or on another app) with {peerName} to confirm no one is intercepting your chat.</p>
           </div>
           <button class="icon-btn" onClick={onClose} aria-label="Close">×</button>
         </div>
@@ -94,7 +94,12 @@ export function FingerprintModal({ acc, peerUserId, peerName, channelId, onClose
               <div class="small muted">
                 {peerName}&apos;s device <code>{d.deviceId.slice(0, 12)}…</code> {d.isBot ? "(Bot)" : ""}
               </div>
-              <button class="btn" type="button" onClick={() => copyCode(d.deviceId, d.fp)}>
+              <button
+                class="btn"
+                type="button"
+                aria-label={`Copy safety code for ${peerName}'s device ${d.deviceId.slice(0, 12)}`}
+                onClick={() => copyCode(d.deviceId, d.fp)}
+              >
                 {copiedId === d.deviceId ? "Copied" : "Copy"}
               </button>
             </div>
@@ -107,7 +112,12 @@ export function FingerprintModal({ acc, peerUserId, peerName, channelId, onClose
               <div class="small muted">
                 Your device <code>{acc.payload.device_id.slice(0, 12)}…</code>
               </div>
-              <button class="btn" type="button" onClick={() => copyCode("self", localFp)}>
+              <button
+                class="btn"
+                type="button"
+                aria-label={`Copy safety code for your device ${acc.payload.device_id.slice(0, 12)}`}
+                onClick={() => copyCode("self", localFp)}
+              >
                 {copiedId === "self" ? "Copied" : "Copy"}
               </button>
             </div>

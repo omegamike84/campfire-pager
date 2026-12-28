@@ -311,7 +311,7 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
             <p class="muted small">
               {step === "server" && "Step 1 of 2 — Connect to server & verify identity"}
               {step === "auth" && `Step 2 of 2 — ${serverInfo?.community_name ?? normalizedUrl}`}
-              {step === "backup" && "Save & verify your 24-word PQ Recovery Key"}
+              {step === "backup" && "Save & verify your 24-word Recovery Key"}
             </p>
           </div>
           {canClose && (
@@ -364,10 +364,12 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
               <div class="tofu-card">
                 <div class="tofu-title">{serverInfo.community_name}</div>
                 <div class="small muted">
-                  Version {serverInfo.server_version} · Suite: <code>{serverInfo.pqc_suite_version}</code>
+                  Version {serverInfo.server_version} · Encryption: Verified
                   {serverInfo.require_invite ? " · Invite Required" : " · Open Registration"}
                 </div>
-                <div class="fingerprint-box">{formatSafetyCode(serverInfo.server_sig_fingerprint_sha384)}</div>
+                {tofuStatus !== "mismatch" && (
+                  <div class="fingerprint-box">{formatSafetyCode(serverInfo.server_sig_fingerprint_sha384)}</div>
+                )}
                 {tofuStatus === "mismatch" && (
                   <div class="stack">
                     <div class="alert alert-danger">

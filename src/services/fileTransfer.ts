@@ -109,12 +109,13 @@ function isAllowedImageMagic(bytes: Uint8Array): string | null {
  * Re-encodes PNG/JPEG/WebP via an offscreen canvas to strip EXIF/GPS metadata.
  * Always validates container header pixel dimensions BEFORE decoding.
  */
-async function stripMainImageExif(file: File, raw: Uint8Array): Promise<Uint8Array> {
-  if (!/^image\/(png|jpeg|webp)$/i.test(file.type)) return raw;
+async function stripMainImageExif(_file: File, raw: Uint8Array): Promise<Uint8Array> {
+  const detectedMime = isAllowedImageMagic(raw);
+  if (!detectedMime) return raw;
   if (!isSafeImageHeader(raw)) {
     throw new Error("Image dimensions exceed safety limits or header is invalid.");
   }
-  const bmp = await createImageBitmap(file);
+  const bmp = await createImageBitmap(new Blob([raw.slice()], { type: detectedMime }));
   try {
     if (bmp.width > MAX_DECODE_DIM || bmp.height > MAX_DECODE_DIM || bmp.width * bmp.height > MAX_IMAGE_PIXELS) {
       throw new Error("Image dimensions exceed safety limits.");
@@ -123,17 +124,16 @@ async function stripMainImageExif(file: File, raw: Uint8Array): Promise<Uint8Arr
     canvas.width = bmp.width;
     canvas.height = bmp.height;
     const ctx = canvas.getContext("2d");
-    if (!ctx) return raw;
+    if (!ctx) {
+      throw new Error("Failed to strip image metadata: canvas 2D context unavailable.");
+    }
     ctx.drawImage(bmp, 0, 0);
-    const outMime = /^image\/png$/i.test(file.type)
-      ? "image/png"
-      : /^image\/webp$/i.test(file.type)
-        ? "image/webp"
-        : "image/jpeg";
     const blob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob(resolve, outMime, outMime === "image/png" ? undefined : 0.92),
+      canvas.toBlob(resolve, detectedMime, detectedMime === "image/png" ? undefined : 0.92),
     );
-    if (!blob) return raw;
+    if (!blob) {
+      throw new Error("Failed to strip image metadata: canvas re-encoding failed.");
+    }
     return new Uint8Array(await blob.arrayBuffer());
   } finally {
     bmp.close();

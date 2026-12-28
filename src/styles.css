@@ -600,6 +600,16 @@ button, input, select, textarea {
   color: var(--text-primary);
 }
 
+.conv-tab-btn {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  padding: 0;
+  white-space: nowrap;
+}
+
 .conv-tab-close {
   border: none;
   background: transparent;
@@ -1346,6 +1356,8 @@ button, input, select, textarea {
 .buddy-row:focus-visible,
 .tab-btn:focus-visible,
 .conv-tab:focus-visible,
+.conv-tab-btn:focus-visible,
+.conv-tab-close:focus-visible,
 .ctx-item:focus-visible,
 .emoji-cell:focus-visible,
 .server-dot-btn:focus-visible,

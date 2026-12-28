@@ -884,10 +884,7 @@ export class AccountManager {
     if (type === "treekem_commit") {
       const channelId = String(payload.channel_id ?? "");
       if (!channelId) return;
-      const incomingEpoch = Number(payload.epoch ?? 0);
-      const sinceEpoch =
-        Number.isFinite(incomingEpoch) && incomingEpoch > 0 ? incomingEpoch : undefined;
-      const applied = await acc.client.applyTreekemCommitEvent(channelId, sinceEpoch).catch(() => 0);
+      const applied = await acc.client.applyTreekemCommitEvent(channelId).catch(() => 0);
       if (applied > 0) {
         const latest = acc.client.getLatestChannelCek(channelId);
         if (latest) {
