@@ -294,6 +294,30 @@ export class AccountManager {
       } catch {
         // best-effort logout
       }
+      for (const r of acc.dmRatchets.values()) r.wipe();
+      acc.dmRatchets.clear();
+      const handlesToRelease: string[] = [];
+      if (acc.payload.ik_sig_priv_b64) handlesToRelease.push(acc.payload.ik_sig_priv_b64);
+      if (acc.payload.dk_kem_priv_b64) handlesToRelease.push(acc.payload.dk_kem_priv_b64);
+      if (acc.payload.cek_keyring && typeof acc.payload.cek_keyring === "object") {
+        for (const h of Object.values(acc.payload.cek_keyring)) {
+          if (typeof h === "string" && h) handlesToRelease.push(h);
+        }
+      }
+      try {
+        acc.client.zeroizeSecrets();
+      } catch {
+        // ignore
+      }
+      if (handlesToRelease.length > 0 && typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+        void import("@tauri-apps/api/core")
+          .then(async ({ invoke }) => {
+            for (const h of handlesToRelease) {
+              await invoke("pqc_key_handle_release", { handleB64: h }).catch(() => {});
+            }
+          })
+          .catch(() => {});
+      }
     }
     this.accounts.delete(accountKey);
     await storeDeleteAccount(accountKey);

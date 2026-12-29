@@ -20,7 +20,8 @@ use tauri::{Manager, WindowEvent};
 use tray::TrayState;
 
 #[tauri::command]
-fn get_process_rss_kb() -> u64 {
+fn get_process_rss_kb(window: tauri::WebviewWindow) -> Result<u64, String> {
+    crate::require_main_window(&window)?;
     #[cfg(target_os = "linux")]
     {
         if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
@@ -28,22 +29,28 @@ fn get_process_rss_kb() -> u64 {
                 if let Some(rest) = line.strip_prefix("VmRSS:") {
                     if let Some(num) = rest.split_whitespace().next() {
                         if let Ok(kb) = num.parse::<u64>() {
-                            return kb;
+                            return Ok(kb);
                         }
                     }
                 }
             }
         }
     }
-    0
+    Ok(0)
 }
 
 #[tauri::command]
-fn report_smoke_check(app: tauri::AppHandle, json_report: String) {
+fn report_smoke_check(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    json_report: String,
+) -> Result<(), String> {
+    crate::require_main_window(&window)?;
     if std::env::var("CAMPFIRE_PAGER_SMOKE_CHECK").as_deref() == Ok("1") {
         println!("CAMPFIRE_PAGER_SMOKE_REPORT={json_report}");
         app.exit(0);
     }
+    Ok(())
 }
 
 fn main() {
@@ -95,10 +102,10 @@ fn main() {
                 return;
             }
             if matches!(event, WindowEvent::Destroyed) {
-                window
-                    .app_handle()
-                    .state::<media::NativeMediaState>()
-                    .stop_all();
+                window.app_handle().state::<media::NativeMediaState>().stop_all();
+                window.app_handle().state::<P2pStreamState>().clear_all();
+                window.app_handle().state::<ApprovedFilePathsState>().clear_all();
+                window.app_handle().state::<KeyHandleRegistry>().clear_all();
             } else if let WindowEvent::CloseRequested { api, .. } = event {
                 let tray_state = window.app_handle().state::<TrayState>();
                 if tray_state.available.load(Ordering::Relaxed)

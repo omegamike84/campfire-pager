@@ -1321,7 +1321,11 @@ export function App() {
           if (!acc) return;
           await acc.client.sendFriendRequest(handle);
           await manager.refreshDirectoryState(accountKey);
-          flashToast(`Sent friend request to ${handle}`);
+          flashToast(
+            handle.toLowerCase().startsWith("campfire://contact/")
+              ? "Sent friend request via PQ Contact Card"
+              : `Sent friend request to ${handle}`,
+          );
         }}
         onAcceptFriend={async (accountKey, peerUserId) => {
           const acc = manager.getAccount(accountKey);

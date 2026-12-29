@@ -738,7 +738,7 @@ export function Sidebar(props: Props) {
               type="text"
               value={friendHandle}
               onInput={(e) => setFriendHandle((e.target as HTMLInputElement).value)}
-              placeholder="Add friend (user or user@domain)"
+              placeholder="Handle or campfire://contact/..."
             />
             <button class="btn" type="submit">
               Add
