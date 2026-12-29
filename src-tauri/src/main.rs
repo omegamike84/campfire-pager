@@ -5,11 +5,13 @@ mod windows;
 
 pub(crate) use campfire_tauri_core::require_main_window;
 use campfire_tauri_core::{
-    audio, autostart, hotkeys, install_pq_tls_provider, media, net, pqc, proxy, store,
+    audio, autostart, fs_stream, hotkeys, install_pq_tls_provider, media, net, pqc, proxy, store,
 };
 use autostart::{AutostartConfig, AutostartState};
+use fs_stream::{ApprovedFilePathsState, P2pStreamState};
 use hotkeys::HotkeyState;
 use net::NetState;
+use pqc::KeyHandleRegistry;
 use proxy::ProxyState;
 use std::sync::atomic::Ordering;
 use store::{PopoutScopeState, StoreConfig, StoreState};
@@ -64,6 +66,9 @@ fn main() {
         .manage(NetState::default())
         .manage(ProxyState::default())
         .manage(StoreState::default())
+        .manage(KeyHandleRegistry::default())
+        .manage(ApprovedFilePathsState::default())
+        .manage(P2pStreamState::default())
         .manage(PopoutScopeState::default())
         .manage(AutostartState::new(AutostartConfig::pager()))
         .manage(HotkeyState::default())
