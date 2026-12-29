@@ -1670,12 +1670,20 @@ export function App() {
                   if (!acc) return;
                   void (async () => {
                     try {
-                      await acc.client.acceptDmCall(cur.dmId, cur.callId);
-                      await callManager.joinCall(acc, cur.dmId, cur.callId, cur.callerName, cur.isVideo, {
-                        input: prefsRef.current.input_device,
-                        output: prefsRef.current.output_device,
-                        video: prefsRef.current.video_device,
-                      });
+                      const accepted = await acc.client.acceptDmCall(cur.dmId, cur.callId);
+                      await callManager.joinCall(
+                        acc,
+                        cur.dmId,
+                        cur.callId,
+                        cur.callerName,
+                        cur.isVideo,
+                        {
+                          input: prefsRef.current.input_device,
+                          output: prefsRef.current.output_device,
+                          video: prefsRef.current.video_device,
+                        },
+                        accepted.federated_join ?? null,
+                      );
                     } catch (err) {
                       flashToast(`Failed joining call: ${String(err)}`);
                     }

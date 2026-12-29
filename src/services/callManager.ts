@@ -1,6 +1,27 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { FederatedCallJoinInfo } from "@campfire/sdk/browser";
 import type { LocalParticipant, RemoteParticipant, Room } from "livekit-client";
 import type { AccountRuntimeState } from "./accountManager";
+
+export function filterTurnOnlyIceServers(
+  servers: ReadonlyArray<{ urls?: string | string[]; username?: string | null; credential?: string | null }> | null | undefined,
+): RTCIceServer[] {
+  if (!Array.isArray(servers)) return [];
+  const out: RTCIceServer[] = [];
+  for (const entry of servers) {
+    if (!entry || !entry.urls) continue;
+    const rawUrls = Array.isArray(entry.urls) ? entry.urls : [entry.urls];
+    const turnUrls = rawUrls
+      .map((u: unknown) => String(u ?? "").trim())
+      .filter((u: string) => /^turns?:/i.test(u));
+    if (turnUrls.length === 0) continue;
+    const item: RTCIceServer = { urls: turnUrls };
+    if (entry.username) item.username = String(entry.username);
+    if (entry.credential) item.credential = String(entry.credential);
+    out.push(item);
+  }
+  return out;
+}
 
 export interface CallParticipantTile {
   identity: string;
@@ -109,6 +130,7 @@ export class CallManager {
     title: string,
     isVideo: boolean,
     preferredDevices?: PreferredMediaDevices,
+    federatedJoin?: FederatedCallJoinInfo | null,
   ): Promise<void> {
     await this.leaveCall(acc);
 
@@ -122,15 +144,30 @@ export class CallManager {
       );
     }
 
-    const joined = await acc.client.joinDmCall(dmId);
+    const joined = await acc.client.joinDmCall(dmId, {
+      federatedJoin: federatedJoin ?? undefined,
+    });
     const mek = joined.mek;
     if (!mek || mek.byteLength !== 32) {
       throw new Error("Missing 32-byte SFrame MEK; refusing unencrypted media call.");
     }
+    let relayRtcConfig: RTCConfiguration | undefined;
+    if (joined.relay_only) {
+      const turnOnly = filterTurnOnlyIceServers(joined.relay_ice_servers);
+      if (turnOnly.length === 0) {
+        throw new Error(
+          "Relayed federated call requires a TURN/TURNS relay server to protect your IP. Refusing direct connection.",
+        );
+      }
+      relayRtcConfig = {
+        iceTransportPolicy: "relay",
+        iceServers: turnOnly,
+      };
+    }
 
     try {
       let connectUrl = joined.livekit_url;
-      if (acc.payload.ca_pem) {
+      if (acc.payload.ca_pem && (!joined.is_federated || joined.relay_only)) {
         const proxied = await invoke<{ proxy_id: string; local_ws_url: string }>("proxy_start_wss", {
           targetWssUrl: joined.livekit_url,
           serverUrl: acc.payload.server_url,
@@ -154,6 +191,7 @@ export class CallManager {
       const room = new lk.Room({
         e2ee: { keyProvider, worker },
         adaptiveStream: isVideo,
+        ...(relayRtcConfig ? { rtcConfig: relayRtcConfig } : {}),
       });
       this.room = room;
 
@@ -173,7 +211,11 @@ export class CallManager {
         this.emit();
       });
 
-      await room.connect(connectUrl, joined.token);
+      if (relayRtcConfig) {
+        await room.connect(connectUrl, joined.token, { rtcConfig: relayRtcConfig });
+      } else {
+        await room.connect(connectUrl, joined.token);
+      }
       await room.setE2EEEnabled(true);
       this.preferredOutput = preferredDevices?.output || "Default";
       if (preferredDevices && navigator.mediaDevices?.enumerateDevices) {
