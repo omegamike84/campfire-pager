@@ -174,3 +174,80 @@ export function wrapSelection(
     nextEnd: end + marker.length,
   };
 }
+
+export interface VirtualWindowRange {
+  start: number;
+  end: number;
+  topSpacerPx: number;
+  bottomSpacerPx: number;
+}
+
+/**
+ * Pure scroll-anchored virtualization window math for 10k+ row chat feeds.
+ * Always keeps `end - start <= maxVisibleRows` (capped at 60 mounted DOM rows).
+ */
+export function computeVirtualWindow(params: {
+  totalCount: number;
+  scrollTop: number;
+  viewportHeight: number;
+  estimatedRowHeight?: number;
+  maxVisibleRows?: number;
+  overscan?: number;
+}): VirtualWindowRange {
+  const total = Math.max(0, Math.floor(params.totalCount));
+  const rowH = Math.max(24, params.estimatedRowHeight ?? 64);
+  const maxRows = Math.max(1, Math.min(60, Math.floor(params.maxVisibleRows ?? 60)));
+  const overscan = Math.max(0, Math.floor(params.overscan ?? 8));
+  if (total === 0) {
+    return { start: 0, end: 0, topSpacerPx: 0, bottomSpacerPx: 0 };
+  }
+  if (total <= maxRows) {
+    return { start: 0, end: total, topSpacerPx: 0, bottomSpacerPx: 0 };
+  }
+  const firstVisible = Math.max(0, Math.floor(Math.max(0, params.scrollTop) / rowH));
+  const visibleCount = Math.max(1, Math.ceil(Math.max(rowH, params.viewportHeight) / rowH));
+  let start = Math.max(0, firstVisible - overscan);
+  let end = Math.min(total, firstVisible + visibleCount + overscan);
+  if (end - start > maxRows) {
+    end = start + maxRows;
+  }
+  if (end === total) {
+    start = Math.max(0, total - maxRows);
+  }
+  return {
+    start,
+    end,
+    topSpacerPx: start * rowH,
+    bottomSpacerPx: Math.max(0, (total - end) * rowH),
+  };
+}
+
+export function formatKeybindFromEvent(e: {
+  key: string;
+  ctrlKey?: boolean;
+  shiftKey?: boolean;
+  altKey?: boolean;
+  metaKey?: boolean;
+}): string | null {
+  const k = e.key;
+  if (!k || k === "Control" || k === "Shift" || k === "Alt" || k === "Meta") return null;
+  if (k === "Escape") return null;
+  const parts: string[] = [];
+  if (e.ctrlKey) parts.push("Ctrl");
+  if (e.altKey) parts.push("Alt");
+  if (e.shiftKey) parts.push("Shift");
+  if (e.metaKey) parts.push("Meta");
+  const normalizedKey = k === " " ? "Space" : k.length === 1 ? k.toUpperCase() : k;
+  parts.push(normalizedKey);
+  return parts.join("+");
+}
+
+const KEY_HANDLE_MAGIC = [0x43, 0x46, 0x4b, 0x48, 0x76, 0x31, 0x00, 0x01];
+
+export function isOpaqueKeyHandle(bytes: Uint8Array | null | undefined): boolean {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength !== 24) return false;
+  for (let i = 0; i < KEY_HANDLE_MAGIC.length; i += 1) {
+    if (bytes[i] !== KEY_HANDLE_MAGIC[i]) return false;
+  }
+  return true;
+}

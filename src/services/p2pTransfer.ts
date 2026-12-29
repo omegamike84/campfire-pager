@@ -6,8 +6,18 @@ import {
   selectSafeIceConfig,
   utf8Decode,
 } from "@campfire/sdk/browser";
+import {
+  p2pRecvAbort,
+  p2pRecvFinalizeToSave,
+  p2pRecvOpen,
+  p2pRecvWriteChunk,
+} from "../sdk/tauriAdapters.ts";
 import { sanitizeDownloadFilename } from "../utils/filename.ts";
 import type { AccountRuntimeState } from "./accountManager";
+
+function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
 
 const P2P_CHUNK_SIZE = 64 * 1024; // 64 KiB CFP2 chunks
 export const MAX_P2P_FILE_BYTES = 256 * 1024 * 1024; // 256 MiB receiver safety cap
@@ -93,6 +103,7 @@ interface ActiveTransfer {
   filename: string;
   sizeBytes: number;
   receivedBytes: number;
+  useDiskStream: boolean;
   queue: ReturnType<typeof createSequentialQueue>;
 }
 
@@ -228,6 +239,7 @@ export class P2pTransferManager {
       filename: safeName,
       sizeBytes: file.size,
       receivedBytes: 0,
+      useDiskStream: false,
       queue: createSequentialQueue(),
     };
     this.transfers.set(transferId, tx);
@@ -355,6 +367,15 @@ export class P2pTransferManager {
       );
     }
     const pc = new RTCPeerConnection(iceSel.rtcConfig as RTCConfiguration);
+    const useDiskStream = isTauriRuntime();
+    if (useDiskStream) {
+      await p2pRecvOpen({
+        transferId,
+        suggestedFilename: sanitizeDownloadFilename(offer.filename),
+        expectedSize: offer.sizeBytes,
+        expectedSha384: offer.sha384.toLowerCase(),
+      });
+    }
     const tx: ActiveTransfer = {
       pc,
       acc,
@@ -369,6 +390,7 @@ export class P2pTransferManager {
       filename: offer.filename,
       sizeBytes: offer.sizeBytes,
       receivedBytes: 0,
+      useDiskStream,
       queue: createSequentialQueue(),
     };
     this.transfers.set(transferId, tx);
@@ -416,7 +438,11 @@ export class P2pTransferManager {
             });
             validateIncomingChunkSize(tx.receivedBytes, plaintext.byteLength, tx.sizeBytes);
             tx.expectedIndex += 1;
-            tx.chunks.push(plaintext);
+            if (tx.useDiskStream) {
+              await p2pRecvWriteChunk(transferId, plaintext);
+            } else {
+              tx.chunks.push(plaintext);
+            }
             tx.receivedBytes += plaintext.byteLength;
             this.emit({
               transferId,
@@ -432,29 +458,32 @@ export class P2pTransferManager {
                   `P2P file size mismatch: expected ${tx.sizeBytes}, received ${tx.receivedBytes}`,
                 );
               }
-              const combined = new Uint8Array(tx.receivedBytes);
-              let off = 0;
-              for (let i = 0; i < tx.chunks.length; i += 1) {
-                const c = tx.chunks[i];
-                combined.set(c, off);
-                off += c.byteLength;
-                // Release chunk reference progressively to limit peak memory overhead.
-                tx.chunks[i] = new Uint8Array(0);
-              }
-              tx.chunks = [];
-              const digest = hexEncode(await acc.client.crypto.sha384(combined));
-              if (digest !== tx.expectedSha384) {
-                throw new Error("P2P file SHA-384 integrity mismatch");
-              }
               const safeName = sanitizeDownloadFilename(tx.filename);
-              const url = URL.createObjectURL(
-                new Blob([combined], { type: "application/octet-stream" }),
-              );
-              const a = document.createElement("a");
-              a.href = url;
-              a.download = safeName;
-              a.click();
-              window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+              if (tx.useDiskStream) {
+                await p2pRecvFinalizeToSave(transferId);
+              } else {
+                const combined = new Uint8Array(tx.receivedBytes);
+                let off = 0;
+                for (let i = 0; i < tx.chunks.length; i += 1) {
+                  const c = tx.chunks[i];
+                  combined.set(c, off);
+                  off += c.byteLength;
+                  tx.chunks[i] = new Uint8Array(0);
+                }
+                tx.chunks = [];
+                const digest = hexEncode(await acc.client.crypto.sha384(combined));
+                if (digest !== tx.expectedSha384) {
+                  throw new Error("P2P file SHA-384 integrity mismatch");
+                }
+                const url = URL.createObjectURL(
+                  new Blob([combined], { type: "application/octet-stream" }),
+                );
+                const a = document.createElement("a");
+                a.href = url;
+                a.download = safeName;
+                a.click();
+                window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+              }
               this.emit({
                 transferId,
                 filename: safeName,
@@ -470,6 +499,9 @@ export class P2pTransferManager {
           } catch (err) {
             tx.cancelled = true;
             tx.chunks = [];
+            if (tx.useDiskStream) {
+              await p2pRecvAbort(transferId);
+            }
             tx.fileKey.fill(0);
             pc.close();
             this.transfers.delete(transferId);
@@ -505,6 +537,9 @@ export class P2pTransferManager {
     } catch (err) {
       tx.cancelled = true;
       tx.chunks = [];
+      if (tx.useDiskStream) {
+        void p2pRecvAbort(transferId);
+      }
       tx.fileKey.fill(0);
       pc.close();
       this.transfers.delete(transferId);

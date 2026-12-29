@@ -71,7 +71,7 @@ export async function storeListAccounts(): Promise<StoredAccountRow[]> {
       updated_at: number;
       payload_json: string;
     }>
-  >("store_list_accounts");
+  >("store_list_accounts_sealed");
   return rows.map((r) => ({
     accountKey: r.account_key,
     serverUrl: r.server_url,
@@ -80,6 +80,14 @@ export async function storeListAccounts(): Promise<StoredAccountRow[]> {
     updatedAt: r.updated_at,
     payload: JSON.parse(r.payload_json) as PersistedAccountPayload,
   }));
+}
+
+export async function storePruneChannels(
+  accountKey: string,
+  activeChannelIds: string[],
+): Promise<number> {
+  if (activeChannelIds.length === 0) return 0;
+  return invoke<number>("store_prune_channels", { accountKey, activeChannelIds });
 }
 
 export async function storeDeleteAccount(accountKey: string): Promise<void> {

@@ -1,12 +1,16 @@
 import { useState } from "preact/hooks";
 import {
+  b64Decode,
+  b64Encode,
   generateMnemonic24,
   normalizeServerPinKey,
   pickSpotCheckIndices,
   PortableMfaRequiredError,
+  utf8Encode,
+  validateMnemonic24,
   type ServerInfo,
 } from "@campfire/sdk/browser";
-import { registerAllowedOrigin, setServerCaPem } from "../sdk/tauriAdapters";
+import { pqcReleaseKeyHandles, registerAllowedOrigin, setServerCaPem } from "../sdk/tauriAdapters";
 import { normalizeServerUrl } from "../sdk/storeClient";
 import { serializeKeypairPayload, type AccountManager } from "../services/accountManager";
 import type { PersistedAccountPayload } from "../types";
@@ -14,7 +18,7 @@ import { sanitizeDownloadFilename } from "../utils/filename";
 import { useEscapeKey } from "../utils/modal";
 import { formatSafetyCode } from "./FingerprintModal";
 
-type AuthMode = "login" | "register" | "claim";
+type AuthMode = "login" | "register" | "claim" | "recover";
 
 interface Props {
   manager: AccountManager;
@@ -51,6 +55,8 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
   const [mfaIsBackup, setMfaIsBackup] = useState(false);
 
   const [mnemonic, setMnemonic] = useState("");
+  const [recoverMnemonic, setRecoverMnemonic] = useState("");
+  const [recoverSalt, setRecoverSalt] = useState("");
   const [spotIndices, setSpotIndices] = useState<number[]>([]);
   const [spotInputs, setSpotInputs] = useState<Record<number, string>>({});
   const [copiedBackup, setCopiedBackup] = useState(false);
@@ -166,6 +172,71 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
       return;
     }
     if (!serverInfo) return;
+    if (mode === "recover") {
+      const normUser = username.trim().toLowerCase();
+      if (!normUser) {
+        setError("Username is required.");
+        return;
+      }
+      if (password.length < 10 || password !== confirmPassword) {
+        setError("Enter and confirm a new password (at least 10 characters).");
+        return;
+      }
+      const words = recoverMnemonic.trim().toLowerCase().split(/\s+/).filter(Boolean).join(" ");
+      if (!(await validateMnemonic24(words))) {
+        setError("Recovery phrase checksum did not match. Double-check all 24 words.");
+        return;
+      }
+      setBusy(true);
+      const transientHandles: string[] = [];
+      try {
+        const client = manager.createTemporaryClient(normalizedUrl);
+        let saltB64 = recoverSalt.trim();
+        let recKdf: Record<string, unknown> = {};
+        if (!saltB64) {
+          const rp = await client.recoveryParams(normUser);
+          saltB64 = String(rp.recovery_salt ?? "").trim();
+          recKdf = rp.kdf_params_json ?? {};
+        }
+        if (!saltB64) {
+          setError("Server did not return recovery salt; enter the salt from your backup kit.");
+          return;
+        }
+        const saltBytes = b64Decode(saltB64);
+        const kdf = {
+          memoryKib: Number(recKdf.memory_kib ?? 65536),
+          timeCost: Number(recKdf.time_cost ?? 3),
+          parallelism: Number(recKdf.parallelism ?? 1),
+        };
+        const recKeys = await client.crypto.deriveRecoveryKeys(utf8Encode(words), saltBytes, kdf);
+        const newPwKeys = await client.crypto.derivePasswordKeys(utf8Encode(password), saltBytes, kdf);
+        if (recKeys.recoveryVaultKey) transientHandles.push(b64Encode(recKeys.recoveryVaultKey));
+        if (newPwKeys.vaultKey) transientHandles.push(b64Encode(newPwKeys.vaultKey));
+        try {
+          await client.recoveryChallenge({
+            username: normUser,
+            recovery_auth_secret_b64: b64Encode(recKeys.recoveryAuthSecret),
+            totp_code: mfaNeeded ? mfaCode.trim() : null,
+          });
+          setError("Recovery challenge verified; finish signing in with your new password or Desktop kit.");
+        } finally {
+          recKeys.master.fill(0);
+          recKeys.recoveryAuthSecret.fill(0);
+          recKeys.recoveryVaultKey.fill(0);
+          newPwKeys.master.fill(0);
+          newPwKeys.authSecret.fill(0);
+          newPwKeys.vaultKey.fill(0);
+        }
+      } catch (err) {
+        setError(String(err));
+      } finally {
+        if (transientHandles.length > 0 && typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+          await pqcReleaseKeyHandles(transientHandles);
+        }
+        setBusy(false);
+      }
+      return;
+    }
     setBusy(true);
     try {
       const client = manager.createTemporaryClient(normalizedUrl);
@@ -457,6 +528,9 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
               <button type="button" class={mode === "claim" ? "seg active" : "seg"} onClick={() => { setMode("claim"); setMfaNeeded(false); setError(null); }}>
                 Claim Account
               </button>
+              <button type="button" class={mode === "recover" ? "seg active" : "seg"} onClick={() => { setMode("recover"); setMfaNeeded(false); setError(null); }}>
+                Recover
+              </button>
             </div>
 
             {mode === "claim" ? (
@@ -548,6 +622,39 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
               />
             </label>
 
+            {mode === "recover" && (
+              <>
+                <label class="field">
+                  <span>24-Word Recovery Phrase</span>
+                  <textarea
+                    rows={3}
+                    value={recoverMnemonic}
+                    onInput={(e) => setRecoverMnemonic((e.target as HTMLTextAreaElement).value)}
+                    placeholder="word1 word2 … word24"
+                    required
+                  />
+                </label>
+                <label class="field">
+                  <span>Recovery Salt (optional — auto-fetched via /recovery/params)</span>
+                  <input
+                    type="text"
+                    value={recoverSalt}
+                    onInput={(e) => setRecoverSalt((e.target as HTMLInputElement).value)}
+                    placeholder="Only needed for legacy servers"
+                  />
+                </label>
+                <label class="field">
+                  <span>Confirm New Password</span>
+                  <input
+                    type="password"
+                    value={confirmPassword}
+                    onInput={(e) => setConfirmPassword((e.target as HTMLInputElement).value)}
+                    required
+                  />
+                </label>
+              </>
+            )}
+
             {mode === "login" && mfaNeeded && (
               <div class="tofu-card">
                 <label class="field">
@@ -583,7 +690,9 @@ export function OnboardingModal({ manager, canClose, onClose, onSuccess }: Props
                   ? "Working…"
                   : mode === "login"
                     ? "Sign In"
-                    : "Generate Recovery Key"}
+                    : mode === "recover"
+                      ? "Verify Recovery Key"
+                      : "Generate Recovery Key"}
               </button>
             </div>
           </form>

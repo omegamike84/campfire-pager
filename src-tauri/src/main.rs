@@ -16,7 +16,7 @@ use proxy::ProxyState;
 use std::sync::atomic::Ordering;
 use store::{PopoutScopeState, StoreConfig, StoreState};
 use tauri::webview::{PermissionKind, PermissionResponse};
-use tauri::{Manager, WindowEvent};
+use tauri::{DragDropEvent, Emitter, Manager, WindowEvent};
 use tray::TrayState;
 
 #[tauri::command]
@@ -101,6 +101,35 @@ fn main() {
                 }
                 return;
             }
+            if let WindowEvent::DragDrop(ev) = event {
+                match ev {
+                    DragDropEvent::Enter { .. } => {
+                        let _ = window.app_handle().emit_to("main", "pager-drag-state", true);
+                    }
+                    DragDropEvent::Leave => {
+                        let _ = window.app_handle().emit_to("main", "pager-drag-state", false);
+                    }
+                    DragDropEvent::Drop { paths, .. } => {
+                        let _ = window.app_handle().emit_to("main", "pager-drag-state", false);
+                        let approved = window.app_handle().state::<ApprovedFilePathsState>();
+                        let mut picked = Vec::new();
+                        for path in paths {
+                            if let Ok(dto) =
+                                approved.register_read_path(path.clone(), Some(256 * 1024 * 1024))
+                            {
+                                picked.push(dto);
+                            }
+                        }
+                        if !picked.is_empty() {
+                            let _ = window
+                                .app_handle()
+                                .emit_to("main", "pager-files-dropped", picked);
+                        }
+                    }
+                    _ => {}
+                }
+                return;
+            }
             if matches!(event, WindowEvent::Destroyed) {
                 window.app_handle().state::<media::NativeMediaState>().stop_all();
                 window.app_handle().state::<P2pStreamState>().clear_all();
@@ -139,16 +168,28 @@ fn main() {
             pqc::pqc_aead_encrypt,
             pqc::pqc_aead_decrypt,
             pqc::pqc_sig_keygen,
+            pqc::pqc_sig_keygen_handle,
             pqc::pqc_sig_public_from_private,
             pqc::pqc_kem_keygen,
+            pqc::pqc_kem_keygen_handle,
+            pqc::pqc_random_cek_handle,
+            pqc::pqc_key_handle_release,
+            pqc::pqc_key_handle_clear_all,
             pqc::pqc_kem_public_from_private,
             pqc::pqc_kem_encapsulate,
             pqc::pqc_kem_decapsulate,
             pqc::pqc_mlkem_keygen,
+            pqc::pqc_mlkem_keygen_handle,
             pqc::pqc_mlkem_encapsulate,
             pqc::pqc_mlkem_decapsulate,
             pqc::pqc_x25519_keygen,
+            pqc::pqc_x25519_keygen_handle,
             pqc::pqc_x25519_dh,
+            pqc::pqc_spqr_dh_ratchet,
+            pqc::pqc_spqr_pq_encap_step,
+            pqc::pqc_spqr_pq_decap_step,
+            pqc::pqc_spqr_chain_step,
+            pqc::pqc_pqxdh_derive_sk_handle,
             pqc::pqc_hkdf_sha384,
             pqc::pqc_hybrid_sign,
             pqc::pqc_hybrid_verify,
@@ -158,6 +199,7 @@ fn main() {
             pqc::pqc_verify_device_self_sig,
             pqc::pqc_wrap_cek_envelope,
             pqc::pqc_unwrap_cek_envelope,
+            pqc::pqc_unwrap_cek_envelope_handle,
             pqc::pqc_encrypt_message,
             pqc::pqc_decrypt_message,
             pqc::pqc_sign_message,
@@ -171,16 +213,27 @@ fn main() {
             pqc::pqc_decrypt_p2p_signal,
             pqc::pqc_wrap_vault,
             pqc::pqc_unwrap_vault,
+            pqc::pqc_unwrap_vault_sealed,
             pqc::pqc_encrypt_device_label,
             pqc::pqc_decrypt_device_label,
             pqc::pqc_encode_p2p_chunk,
             pqc::pqc_decode_p2p_chunk,
+            // Capability-Gated File-Path Streaming & Zero-RAM P2P Transfers
+            fs_stream::fs_pick_file_for_upload,
+            fs_stream::fs_pick_save_path,
+            fs_stream::fs_read_approved_image_bytes,
+            fs_stream::p2p_recv_open,
+            fs_stream::p2p_recv_write_chunk,
+            fs_stream::p2p_recv_finalize_to_save,
+            fs_stream::p2p_recv_abort,
             // PQ-TLS HTTP, Streaming Attachments & WS Bridge
             net::net_register_origin,
             net::net_set_server_ca_pem,
             net::net_http_request,
             net::net_encrypt_and_upload_attachment,
+            net::net_encrypt_and_upload_attachment_from_path,
             net::net_download_and_decrypt_attachment,
+            net::net_download_and_decrypt_attachment_to_path,
             net::net_ws_connect,
             net::net_ws_send,
             net::net_ws_close,
@@ -192,7 +245,9 @@ fn main() {
             store::store_switch_to_os_keyring,
             store::store_lock,
             store::store_upsert_account,
+            store::store_list_accounts_sealed,
             store::store_list_accounts,
+            store::store_prune_channels,
             store::store_delete_account,
             store::store_get_pin,
             store::store_set_pin,

@@ -2,6 +2,7 @@ import { b64Decode, b64Encode, randomUuid } from "@campfire/sdk/browser";
 import { sanitizeDownloadFilename } from "../utils/filename.ts";
 import {
   streamDownloadAndDecryptAttachment,
+  streamDownloadAndDecryptAttachmentToPath,
   streamEncryptAndUploadAttachment,
 } from "../sdk/tauriAdapters.ts";
 import type { AccountRuntimeState } from "./accountManager";
@@ -355,7 +356,7 @@ export class AttachmentCache {
     if (!plain) {
       if (isTauriRuntime() && acc.client.baseUrl) {
         const baseUrl = acc.client.baseUrl.replace(/\/+$/, "");
-        plain = await streamDownloadAndDecryptAttachment({
+        await streamDownloadAndDecryptAttachmentToPath({
           url: `${baseUrl}/api/v1/attachments/${encodeURIComponent(meta.attachment_id)}`,
           authHeader: authHeaderFor(acc),
           channelId,
@@ -365,8 +366,10 @@ export class AttachmentCache {
           isPreview: false,
           expectedSha384Hex: meta.sha384_hex,
           padV: meta.pad_v ?? 0,
+          suggestedFilename: sanitizeDownloadFilename(meta.filename),
         });
-      } else {
+        return;
+      }
         const ct = await acc.client.downloadAttachment(meta.attachment_id);
         const fileKey = b64Decode(meta.file_key_b64);
         try {
@@ -383,7 +386,6 @@ export class AttachmentCache {
         } finally {
           fileKey.fill(0);
         }
-      }
       if (plain.byteLength <= MAX_ATTACHMENT_CACHE_BYTES) {
         while (this.blobBytes + plain.byteLength > MAX_ATTACHMENT_CACHE_BYTES && this.blobs.size > 0) {
           const oldest = this.blobs.keys().next().value;
