@@ -1,4 +1,11 @@
-import { b64Decode, b64Encode, hexEncode, randomUuid, utf8Decode } from "@campfire/sdk/browser";
+import {
+  b64Decode,
+  b64Encode,
+  hexEncode,
+  randomUuid,
+  selectSafeIceConfig,
+  utf8Decode,
+} from "@campfire/sdk/browser";
 import { sanitizeDownloadFilename } from "../utils/filename.ts";
 import type { AccountRuntimeState } from "./accountManager";
 
@@ -194,7 +201,15 @@ export class P2pTransferManager {
     const sha384 = hexEncode(await acc.client.crypto.sha384(raw));
 
     const iceServers = await acc.client.getIceServers().catch(() => []);
-    const pc = new RTCPeerConnection({ iceServers: iceServers as RTCIceServer[] });
+    const dmMeta = acc.dms.find((d) => d.dm_id === dmId || d.channel_id === dmId);
+    const iceSel = selectSafeIceConfig(iceServers as any[], dmMeta);
+    if (iceSel.mode === "blocked_no_turn" || !iceSel.rtcConfig) {
+      fileKey.fill(0);
+      throw new Error(
+        "Direct P2P file transfer is disabled on non-peered DMs without a TURN relay to protect your IP. Send as an encrypted attachment instead.",
+      );
+    }
+    const pc = new RTCPeerConnection(iceSel.rtcConfig as RTCConfiguration);
     const dc = pc.createDataChannel("campfire-p2p-file-v1", { ordered: true });
     dc.binaryType = "arraybuffer";
     dc.bufferedAmountLowThreshold = DC_LOW_WATER_MARK;
@@ -327,7 +342,15 @@ export class P2pTransferManager {
 
     const fileKey = b64Decode(offer.fileKeyB64);
     const iceServers = await acc.client.getIceServers().catch(() => []);
-    const pc = new RTCPeerConnection({ iceServers: iceServers as RTCIceServer[] });
+    const dmMeta = acc.dms.find((d) => d.dm_id === offer.dmId || d.channel_id === offer.dmId);
+    const iceSel = selectSafeIceConfig(iceServers as any[], dmMeta);
+    if (iceSel.mode === "blocked_no_turn" || !iceSel.rtcConfig) {
+      fileKey.fill(0);
+      throw new Error(
+        "Direct P2P file receive is disabled on non-peered DMs without a TURN relay to protect your IP. Ask the sender to use an encrypted attachment instead.",
+      );
+    }
+    const pc = new RTCPeerConnection(iceSel.rtcConfig as RTCConfiguration);
     const tx: ActiveTransfer = {
       pc,
       acc,
