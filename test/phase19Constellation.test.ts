@@ -9,6 +9,14 @@ test("Pager Phase 19 selectSafeIceConfig blocks non-peered host/srflx leaks", ()
   ];
   assert.equal(isNonPeeredFederatedDm({ peer_trust_tier: "peered", is_peered_domain: true }), false);
   assert.equal(isNonPeeredFederatedDm({ peer_trust_tier: "constellation", is_peered_domain: false }), true);
+  // Fail-closed on missing, null, or empty DM metadata.
+  assert.equal(isNonPeeredFederatedDm(undefined), true);
+  assert.equal(isNonPeeredFederatedDm(null), true);
+  assert.equal(isNonPeeredFederatedDm({}), true);
+  assert.equal(
+    selectSafeIceConfig([{ urls: "stun:stun.example.org:3478" }], undefined).mode,
+    "blocked_no_turn",
+  );
 
   const relay = selectSafeIceConfig(mixed, { peer_trust_tier: "lease", is_peered_domain: false });
   assert.equal(relay.mode, "relay_only");

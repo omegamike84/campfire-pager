@@ -206,7 +206,7 @@ export class P2pTransferManager {
     if (iceSel.mode === "blocked_no_turn" || !iceSel.rtcConfig) {
       fileKey.fill(0);
       throw new Error(
-        "Direct P2P file transfer is disabled on non-peered DMs without a TURN relay to protect your IP. Send as an encrypted attachment instead.",
+        "Direct P2P file transfer is blocked on non-peered DMs without a TURN relay to protect your IP. Choose a file under the server upload limit to send encrypted, or ask your server admin to enable a TURN relay.",
       );
     }
     const pc = new RTCPeerConnection(iceSel.rtcConfig as RTCConfiguration);
@@ -242,6 +242,10 @@ export class P2pTransferManager {
 
     pc.onicecandidate = (ev) => {
       if (!ev.candidate || tx.cancelled) return;
+      if (iceSel.mode === "relay_only") {
+        const c = String(ev.candidate.candidate || "").toLowerCase();
+        if (!c.includes(" typ relay")) return;
+      }
       void acc.client
         .sendP2pSignalEncrypted({
           dmId,
@@ -347,7 +351,7 @@ export class P2pTransferManager {
     if (iceSel.mode === "blocked_no_turn" || !iceSel.rtcConfig) {
       fileKey.fill(0);
       throw new Error(
-        "Direct P2P file receive is disabled on non-peered DMs without a TURN relay to protect your IP. Ask the sender to use an encrypted attachment instead.",
+        "Direct P2P file receive is blocked on non-peered DMs without a TURN relay to protect your IP. Ask the sender for a smaller encrypted attachment or link, or ask your admin to enable a TURN relay.",
       );
     }
     const pc = new RTCPeerConnection(iceSel.rtcConfig as RTCConfiguration);
@@ -379,6 +383,10 @@ export class P2pTransferManager {
 
     pc.onicecandidate = (ev) => {
       if (!ev.candidate || tx.cancelled) return;
+      if (iceSel.mode === "relay_only") {
+        const c = String(ev.candidate.candidate || "").toLowerCase();
+        if (!c.includes(" typ relay")) return;
+      }
       void acc.client
         .sendP2pSignalEncrypted({
           dmId: offer.dmId,
