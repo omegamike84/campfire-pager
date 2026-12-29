@@ -34,6 +34,8 @@ export interface PagerPreferences {
   input_device: string;
   output_device: string;
   video_device: string;
+  ptt_keybind?: string;
+  mute_keybind?: string;
   unlock_mode: UnlockMode;
   sync_global_presence: boolean;
   global_presence: PresenceStatus;
@@ -98,6 +100,8 @@ export interface PersistedAccountPayload {
   max_upload_bytes?: number;
   cek_keyring: Record<string, string>;
   dm_ratchet_states?: Record<string, Record<string, any>>;
+  treekem_states?: Record<string, Record<string, any>>;
+  prekey_state?: Record<string, any>;
   presence_override?: PresenceStatus | null;
   server_sig_fingerprint?: string;
 }

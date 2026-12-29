@@ -1,7 +1,7 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { storeSearchMessages } from "../sdk/storeClient";
-import { parseChatMessage, wrapSelection, type FormatNode } from "../utils/chatFormat";
+import { computeVirtualWindow, parseChatMessage, wrapSelection, type FormatNode } from "../utils/chatFormat";
 import { formatByteSize } from "../utils/filename";
 import type { AttachmentMeta, CachedMessage, ConversationRef, HistoryPageMeta, MessageBodyData, MetaContact, SearchHit } from "../types";
 import { EmojiPicker } from "./EmojiPicker";
@@ -81,6 +81,7 @@ interface Props {
   onPopOut?: () => void;
   onStartCall?: (video: boolean) => void;
   onSendFile?: (p2p: boolean) => void;
+  onDroppedFiles?: (files: Array<{ token: string; filename: string; size_bytes: number; mime_guess: string; header_b64: string }>) => void;
   onManageGroup?: () => void;
   onVerifyFingerprint?: () => void;
   onSwitchMetaRoute?: (accountKey: string, peerUserId: string) => void;
@@ -144,6 +145,7 @@ export function ChatView(props: Props) {
   const [searchQuery, setSearchQuery] = useState("");
   const [searchHits, setSearchHits] = useState<SearchHit[]>([]);
   const [windowEnd, setWindowEnd] = useState<number>(props.messages.length);
+  const [dragActive, setDragActive] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const feedRef = useRef<HTMLDivElement>(null);
@@ -194,10 +196,54 @@ export function ChatView(props: Props) {
     };
   }, []);
 
+  useEffect(() => {
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+    let alive = true;
+    const unlisteners: Array<() => void> = [];
+    void import("@tauri-apps/api/event")
+      .then(async ({ listen }) => {
+        if (!alive) return;
+        unlisteners.push(
+          await listen<boolean>("pager-drag-state", (ev) => {
+            if (alive) setDragActive(Boolean(ev.payload));
+          }),
+        );
+        unlisteners.push(
+          await listen<Array<{ token: string; filename: string; size_bytes: number; mime_guess: string; header_b64: string }>>(
+            "pager-files-dropped",
+            (ev) => {
+              if (!alive) return;
+              setDragActive(false);
+              if (Array.isArray(ev.payload) && ev.payload.length > 0) {
+                props.onDroppedFiles?.(ev.payload);
+              }
+            },
+          ),
+        );
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+      for (const u of unlisteners) u();
+    };
+  }, [props.onDroppedFiles]);
+
   const visibleMessages = useMemo(() => {
-    const end = Math.min(props.messages.length, Math.max(MAX_VISIBLE_DOM_ROWS, windowEnd));
-    const start = Math.max(0, end - MAX_VISIBLE_DOM_ROWS);
-    return { start, end, slice: props.messages.slice(start, end) };
+    const win = computeVirtualWindow({
+      totalCount: props.messages.length,
+      scrollTop: Math.max(0, windowEnd - MAX_VISIBLE_DOM_ROWS) * 64,
+      viewportHeight: 64 * 12,
+      estimatedRowHeight: 64,
+      maxVisibleRows: MAX_VISIBLE_DOM_ROWS,
+      overscan: 0,
+    });
+    return {
+      start: win.start,
+      end: win.end,
+      topSpacerPx: win.topSpacerPx,
+      bottomSpacerPx: win.bottomSpacerPx,
+      slice: props.messages.slice(win.start, win.end),
+    };
   }, [props.messages, windowEnd]);
 
   const msgById = useMemo(
@@ -299,6 +345,11 @@ export function ChatView(props: Props) {
 
   return (
     <div class="chat-wrap">
+      {dragActive && (
+        <div class="history-notice small" role="status">
+          Drop file to send encrypted…
+        </div>
+      )}
       <header class="chat-header">
         <div class="chat-header-title">
           <div class="chat-title-line">

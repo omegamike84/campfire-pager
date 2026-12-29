@@ -8,7 +8,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "test": "node --test test/chatFormat.test.ts test/securityAndP2p.test.ts test/storeUrl.test.ts test/phase166Cutover.test.ts",
+    "test": "node --test test/chatFormat.test.ts test/securityAndP2p.test.ts test/storeUrl.test.ts test/phase166Cutover.test.ts test/storeClientAndTransfer.test.ts test/phase19Constellation.test.ts test/phase20RelayedCalls.test.ts test/phase20Parity.test.ts",
     "tauri": "tauri",
     "smoke": "node -e \"import('node:child_process').then(c=>process.exit(c.spawnSync('npx',['tauri','dev'],{stdio:'inherit',shell:true,env:{...process.env,CAMPFIRE_PAGER_SMOKE_CHECK:'1'}}).status??1))\""
   },

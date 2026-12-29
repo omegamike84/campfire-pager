@@ -1,28 +1,151 @@
-# Campfire Pager
+# Campfire Pager (`campfire-pager`)
 
-Lightweight, modern-retro, multi-account desktop pager for [Campfire](../campfire-server) inspired by AIM, ICQ, and Pidgin.
+Open-source (`Apache-2.0`), lightweight AIM/ICQ/Pidgin-inspired multi-account desktop pager for **Campfire**. Built with **Tauri v2**, **Preact**, **Pure-Rust Post-Quantum Cryptography (`campfire-tauri-core`)**, and **`@campfire/sdk/browser`**.
 
-- **Zero-Knowledge NIST Post-Quantum E2EE:** Pure-Rust `mlkem768-mldsa65-aes256gcm-v1` (`fips203`, `fips204`, `x25519-dalek`, `ed25519-dalek`, `aes-gcm`, `argon2`, `zeroize`) — zero `liboqs` or OpenSSL 3.5+ runtime dependency.
-- **Multi-Account Aggregation:** Connect to multiple Campfire servers & accounts concurrently (keyed by `(normalized_server_url, username)`), including existing accounts (TOTP/backup MFA + new-device onboarding), invite-code registration (24-word BIP-39 recovery + 3-word spot check), and admin-provisioned claim tokens.
-- **Consolidated Buddy List & Channels:** Server profile avatars (ETag/LRU), live presence (with hollow `unknown` dots for federated peers), optional local Pidgin-style meta-contacts, collapsible Offline category, Group DMs, Campfire text channels, right-click context menus, and double-click open/pop-out.
-- **Rich Safe Messaging:** Virtualized chat feed (`<= 50` DOM rows), encrypted local SQLite cache (rolling 500 messages/conversation + cross-account search), fault-tolerant paginated history sync (`25 / 50 / 100` recent messages on open, post, or WS reconnect + on-demand "Load older messages" + collapsed missing-epoch notice), `**bold**`, `*italic*`, `__underline__`, code blocks, Unicode + decrypted server custom `:shortcodes:` emoji picker, and strict XSS-safe rendering.
-- **E2EE Calls & File Transfers:** Fail-closed `livekit-client` SFrame E2EE 1:1/Group/Federated DM audio & video calls (plus ephemeral loopback WSS proxy for LAN self-signed certs), EXIF-stripped encrypted attachments, and explicit direct P2P (`campfire-p2p-file-v1`) transfers with auto-prompt above server limits.
-- **Two-Tone Retro-Modern UX:** Antigravity-inspired Light / Dark / System themes, Compact Pager Mode vs Full Mode layout toggle, UI scaling (`0.9–1.75×`, default `1.15×`), inline SVG iconography, colored status picker, system tray minimize/close-to-tray (with graceful Linux fallback), configurable OS notifications with privacy toggle, and toggleable CC0 Kenney retro sounds.
+- **Current Milestone:** Phase 20 Complete (Full V2 Opaque-Handle Parity, Streaming File IPC, Recovery Flow, and Relayed 1:1 Calls)
+- **Protocol:** `campfire-server/PROTOCOL.md` v0.25
+- **PQC Suite:** `mlkem768-mldsa65-aes256gcm-v1`
 
-## Development
+End users require zero `liboqs`, OpenSSL 3.5+, Godot, Python, or Node.js runtime dependencies.
+
+---
+
+## Key Features
+
+- **Compact Buddy-List UX:** Uses a low-overhead buddy list, tabbed chat windows, system tray notifications, global Push-to-Talk keybind capture, and a live microphone input meter.
+- **Pure-Rust PQ Crypto and TLS (`campfire-tauri-core`):** Implements `X25519 + ML-KEM-768` (`fips203`), `Ed25519 + ML-DSA-65` (`fips204`), `AES-256-GCM`, and `Argon2id` in pure Rust with PQ-hybrid TLS 1.3 (`rustls` + `aws_lc_rs` + `prefer-post-quantum`).
+- **Opaque Key Handles (V2 Security Boundary):** Keeps all private keys in Rust memory (`CFKHv1` handles). Uses `store_list_accounts_sealed` and `store_prune_channels` so the WebView JavaScript layer never sees raw secrets.
+- **Zero-RAM Disk-Streamed Files and Native Drag-and-Drop:** Streams encrypted attachment downloads and `campfire-p2p-file-v1` (`CFP2`) transfers straight to disk. Supports native OS file drag-and-drop uploads.
+- **Virtualized Message Feed:** Renders at most 60 DOM rows (`computeVirtualWindow <= 60`) for low memory use in long chats.
+- **Post-Quantum DMs, Recovery, and Relayed Calls:** Supports two-sided `PQXDH + SPQR` 1:1 ratchets, Deniable DMs, Reachability policies, PQ Contact Cards, enumeration-safe `/api/v1/auth/recovery/params` Recover mode, and zero-IP-disclosure relayed 1:1 federated calls with TURN-only `rtcConfig`.
+- **9 Built-In Themes + System (Auto):** Includes compact **Pager Dark** (`pager_dark`) and **Pager Light** (`pager_light`) themes alongside all standard Campfire themes.
+
+---
+
+## Prerequisites (Building From Source)
+
+- **Node.js:** `24.0+` and `npm`
+- **Rust:** Stable toolchain (`rustup`, `cargo`, `rustc`)
+- **System build libraries:** Platform WebView2 / WebKit2GTK, `cmake`, `pkg-config`, and keyring libraries. Read [`PACKAGING.md`](./PACKAGING.md) for exact Linux (`Arch`, `Debian/Ubuntu`, `Fedora`), Windows, and macOS dependency commands.
+- **Sibling `campfire-sdk` checkout:** `campfire-pager` links `@campfire/sdk` (`file:../campfire-sdk/ts`) and `campfire-tauri-core` (`../../campfire-sdk/rust/campfire-tauri-core`).
+
+Place both repositories in the same parent folder:
+
+```text
+parent-dir/
+├── campfire-sdk/
+└── campfire-pager/
+```
+
+---
+
+## Clone the Repository
+
+1. Clone `campfire-sdk` (`main` for releases, or `dev` for active development):
 
 ```bash
-# Prerequisites: Node 24+, Rust toolchain, sibling ../campfire-sdk checkout,
-# and platform WebView deps (see PACKAGING.md for Linux, Windows, and macOS).
+git clone --branch main https://github.com/omegamike84/campfire-sdk.git
+```
+
+2. Clone `campfire-pager` next to `campfire-sdk`:
+
+```bash
+git clone --branch main https://github.com/omegamike84/campfire-pager.git
+cd campfire-pager
+```
+
+To use a specific release tag instead of `main`, run `git checkout <release-tag>` in both repositories.
+
+---
+
+## Install and Compile
+
+### 1. Install Dependencies and Build the Frontend
+
+```bash
+npm install
+npm run build
+```
+
+### 2. Run Verification Tests
+
+Run both the TypeScript unit tests and the Rust backend tests:
+
+```bash
+npm test
+cargo test --locked --manifest-path src-tauri/Cargo.toml
+```
+
+### 3. Run in Development Mode
+
+```bash
+npm run tauri dev
+```
+
+Run the automated startup smoke check:
+
+```bash
+npm run smoke
+```
+
+### 4. Compile a Release Binary or Installer
+
+Build a native release binary with embedded assets:
+
+```bash
+npm run build
+cd src-tauri && cargo build --release --locked --features tauri/custom-protocol
+cd ..
+```
+
+Or build platform installer bundles (`.deb`, `.rpm`, `AppImage`, `.msi`, `.exe`, `.dmg`):
+
+```bash
+npx tauri build
+```
+
+On Arch Linux, you can build and install with `PKGBUILD`:
+
+```bash
+cd packaging/arch && makepkg -si
+```
+
+Read [`PACKAGING.md`](./PACKAGING.md) for per-OS bundle flags and packaging notes.
+
+---
+
+## Upgrade After a Release
+
+### Upgrade a Pre-Built Release
+
+1. Close Campfire Pager.
+2. Download the new release package for your OS and verify its checksum.
+3. Install the new package (or replace the AppImage / `.app` bundle).
+4. Start Campfire Pager. Sealed multi-account vaults and preferences stay intact.
+
+### Upgrade From Source
+
+1. Close Campfire Pager.
+2. Fetch and pull the latest `main` branch (or check out a release tag) in both `campfire-sdk` and `campfire-pager`:
+
+```bash
+git -C ../campfire-sdk fetch origin && git -C ../campfire-sdk checkout main && git -C ../campfire-sdk pull --ff-only origin main
+git fetch origin && git checkout main && git pull --ff-only origin main
+```
+
+3. Update dependencies, rebuild, and run tests:
+
+```bash
 npm install
 npm run build
 npm test
-
-cd src-tauri
-cargo test --offline
-cargo build --release --offline --features tauri/custom-protocol
+cargo test --locked --manifest-path src-tauri/Cargo.toml
 ```
+
+4. Rebuild your release binary or installer (`npx tauri build` or `cd packaging/arch && makepkg -si`).
+
+---
 
 ## License
 
-Apache-2.0 — see [LICENSE](./LICENSE). Bundled CC0 sound credits are listed in [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).
+Apache License 2.0 — see [`LICENSE`](./LICENSE) and [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md).

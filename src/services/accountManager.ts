@@ -5,21 +5,26 @@ import {
   PortableSpqrDoubleRatchet,
   PortableTofuMismatchError,
   PortableTofuPinStore,
+  respondPortablePqxdh,
   utf8Decode,
   utf8Encode,
   type Channel,
   type DecryptedMessage,
   type DmThread,
   type FriendEntry,
+  type PortablePrekeyLocalState,
+  type PqxdhInitMetadata,
   type PresenceStatus,
   type ReadState,
   type WsLike,
 } from "@campfire/sdk/browser";
 import {
+  clearAllKeyHandles,
   createTauriCryptoProvider,
   createTauriFetch,
   createTauriMlkemProvider,
   createTauriWsFactory,
+  pqcReleaseKeyHandles,
   registerAllowedOrigin,
   setServerCaPem,
 } from "../sdk/tauriAdapters";
@@ -210,6 +215,9 @@ export class AccountManager {
     if (payload.cek_keyring && Object.keys(payload.cek_keyring).length > 0) {
       client.importKeyring(payload.cek_keyring);
     }
+    if (payload.treekem_states && Object.keys(payload.treekem_states).length > 0) {
+      client.importTreekemStates(payload.treekem_states);
+    }
     const dmRatchets = new Map<string, PortableSpqrDoubleRatchet>();
     if (payload.dm_ratchet_states && typeof payload.dm_ratchet_states === "object") {
       for (const [channelId, rawState] of Object.entries(payload.dm_ratchet_states)) {
@@ -224,6 +232,35 @@ export class AccountManager {
         }
       }
     }
+    client.setPqxdhResponder(async (channelId, pqxdhInit) => {
+      const accKey = makeAccountKey(payload.server_url, payload.username);
+      const liveAcc = this.accounts.get(accKey);
+      const pkState = (liveAcc?.payload.prekey_state ?? payload.prekey_state) as
+        | PortablePrekeyLocalState
+        | undefined;
+      if (!pkState || !pkState.spk_x25519_priv_b64 || !pkState.spk_mlkem_priv_b64) {
+        return null;
+      }
+      const { ratchet } = await respondPortablePqxdh({
+        dmId: channelId,
+        localPrekeyState: pkState,
+        pqxdhInit: pqxdhInit as PqxdhInitMetadata,
+        mlkem: this.mlkem,
+      });
+      const normCid = channelId.trim().toLowerCase();
+      (liveAcc?.dmRatchets ?? dmRatchets).set(normCid, ratchet);
+      if (liveAcc) {
+        liveAcc.payload.dm_ratchet_states = this.exportDmRatchetStates(liveAcc);
+        void storeUpsertAccount(
+          accKey,
+          liveAcc.payload.server_url,
+          liveAcc.payload.username,
+          liveAcc.enabled,
+          liveAcc.payload,
+        ).catch(() => {});
+      }
+      return ratchet;
+    });
     return { client, dmRatchets };
   }
 
@@ -293,6 +330,24 @@ export class AccountManager {
         await acc.client.logout(false);
       } catch {
         // best-effort logout
+      }
+      for (const r of acc.dmRatchets.values()) r.wipe();
+      acc.dmRatchets.clear();
+      const handlesToRelease: string[] = [];
+      if (acc.payload.ik_sig_priv_b64) handlesToRelease.push(acc.payload.ik_sig_priv_b64);
+      if (acc.payload.dk_kem_priv_b64) handlesToRelease.push(acc.payload.dk_kem_priv_b64);
+      if (acc.payload.cek_keyring && typeof acc.payload.cek_keyring === "object") {
+        for (const h of Object.values(acc.payload.cek_keyring)) {
+          if (typeof h === "string" && h) handlesToRelease.push(h);
+        }
+      }
+      try {
+        acc.client.zeroizeSecrets();
+      } catch {
+        // ignore
+      }
+      if (handlesToRelease.length > 0 && typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+        void pqcReleaseKeyHandles(handlesToRelease);
       }
     }
     this.accounts.delete(accountKey);
@@ -1196,6 +1251,9 @@ export class AccountManager {
       }
     }
     this.accounts.clear();
+    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+      void clearAllKeyHandles();
+    }
   }
 }
 

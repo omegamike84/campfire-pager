@@ -1,7 +1,21 @@
 import { b64Decode, b64Encode, randomUuid } from "@campfire/sdk/browser";
-import { sanitizeDownloadFilename } from "../utils/filename";
+import { sanitizeDownloadFilename } from "../utils/filename.ts";
+import {
+  streamDownloadAndDecryptAttachment,
+  streamDownloadAndDecryptAttachmentToPath,
+  streamEncryptAndUploadAttachment,
+} from "../sdk/tauriAdapters.ts";
 import type { AccountRuntimeState } from "./accountManager";
 import type { AttachmentMeta } from "../types";
+
+function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+function authHeaderFor(acc: AccountRuntimeState): string | undefined {
+  const token = acc.client.getAccessToken?.();
+  return token ? `Bearer ${token}` : undefined;
+}
 
 const MAX_PREVIEW_DIM = 320;
 const MAX_DECODE_DIM = 4096;
@@ -192,57 +206,145 @@ export class AttachmentCache {
     const rawOrig = new Uint8Array(await file.arrayBuffer());
     const raw = await stripMainImageExif(file, rawOrig);
     const attachmentId = randomUuid();
-    const enc = await acc.client.crypto.encryptAttachmentBlob({
-      plaintext: raw,
-      channelId,
-      attachmentId,
-      isPreview: false,
-      pad: true,
-    });
-    const uploaded = await acc.client.uploadAttachment(
-      channelId,
-      enc.ciphertext,
-      attachmentId,
-    );
+    const useStreaming = isTauriRuntime() && Boolean(acc.client.baseUrl);
+    const authHeader = authHeaderFor(acc);
 
-    let previewId: string | null = null;
-    let previewNonceB64: string | null = null;
-    let previewSha: string | null = null;
-    let previewPadV: number | undefined;
-    const previewBytes = await createStrippedPreview(file, raw);
-    if (previewBytes) {
-      const pid = randomUuid();
-      const pEnc = await acc.client.crypto.encryptAttachmentBlob({
-        plaintext: previewBytes,
+    let resolvedAttachmentId = attachmentId;
+    let fileKey: Uint8Array;
+    let nonce: Uint8Array;
+    let sha384Hex: string;
+    let padV = 1;
+
+    if (useStreaming) {
+      const baseUrl = acc.client.baseUrl.replace(/\/+$/, "");
+      const up = await streamEncryptAndUploadAttachment({
+        url: `${baseUrl}/api/v1/channels/${encodeURIComponent(channelId)}/attachments`,
+        authHeader,
         channelId,
-        attachmentId: pid,
-        fileKey: enc.fileKey,
-        isPreview: true,
+        attachmentId,
+        isPreview: false,
+        pad: true,
+        plaintext: raw,
+      });
+      if (up.status < 200 || up.status >= 300) {
+        up.fileKey.fill(0);
+        throw new Error(`Attachment upload failed (HTTP ${up.status})`);
+      }
+      try {
+        const parsed = JSON.parse(up.serverBody) as {
+          attachment_id?: string | number;
+          id?: string | number;
+        };
+        const candidate = parsed.attachment_id ?? parsed.id;
+        if (candidate !== undefined && candidate !== null && String(candidate).trim() !== "") {
+          resolvedAttachmentId = String(candidate);
+        }
+      } catch {
+        resolvedAttachmentId = up.attachmentId || attachmentId;
+      }
+      fileKey = up.fileKey;
+      nonce = up.nonce;
+      sha384Hex = up.sha384Hex;
+      padV = up.padV || 1;
+    } else {
+      const enc = await acc.client.crypto.encryptAttachmentBlob({
+        plaintext: raw,
+        channelId,
+        attachmentId,
+        isPreview: false,
         pad: true,
       });
-      await acc.client.uploadAttachment(channelId, pEnc.ciphertext, pid);
-      previewId = pid;
-      previewNonceB64 = b64Encode(pEnc.nonce);
-      previewSha = pEnc.sha384Hex;
-      previewPadV = pEnc.padV ?? 1;
+      let uploaded: Record<string, unknown>;
+      try {
+        uploaded = await acc.client.uploadAttachment(
+          channelId,
+          enc.ciphertext,
+          attachmentId,
+        );
+      } catch (err) {
+        enc.fileKey.fill(0);
+        throw err;
+      }
+      const candidate = uploaded.attachment_id ?? uploaded.id;
+      resolvedAttachmentId =
+        candidate !== undefined && candidate !== null && String(candidate).trim() !== ""
+          ? String(candidate)
+          : attachmentId;
+      fileKey = enc.fileKey;
+      nonce = enc.nonce;
+      sha384Hex = enc.sha384Hex;
+      padV = enc.padV ?? 1;
     }
 
-    const meta: AttachmentMeta = {
-      attachment_id: String((uploaded as any).id ?? attachmentId),
-      filename: file.name.slice(0, 128),
-      mime_type: file.type || "application/octet-stream",
-      size_bytes: file.size,
-      file_key_b64: b64Encode(enc.fileKey),
-      nonce_b64: b64Encode(enc.nonce),
-      sha384_hex: enc.sha384Hex,
-      preview_attachment_id: previewId,
-      preview_nonce_b64: previewNonceB64,
-      preview_sha384_hex: previewSha,
-      pad_v: enc.padV ?? 1,
-      ...(previewPadV !== undefined ? { preview_pad_v: previewPadV } : {}),
-    };
-    enc.fileKey.fill(0);
-    return { suggestP2p: false, meta };
+    try {
+      let previewId: string | null = null;
+      let previewNonceB64: string | null = null;
+      let previewSha: string | null = null;
+      let previewPadV: number | undefined;
+      const previewBytes = await createStrippedPreview(file, raw);
+      if (previewBytes) {
+        if (useStreaming) {
+          const baseUrl = acc.client.baseUrl.replace(/\/+$/, "");
+          const pUp = await streamEncryptAndUploadAttachment({
+            url: `${baseUrl}/api/v1/attachments/${encodeURIComponent(resolvedAttachmentId)}/preview`,
+            authHeader,
+            channelId,
+            attachmentId: resolvedAttachmentId,
+            isPreview: true,
+            fileKey,
+            pad: true,
+            plaintext: previewBytes,
+          });
+          try {
+            if (pUp.status < 200 || pUp.status >= 300) {
+              throw new Error(`Attachment preview upload failed (HTTP ${pUp.status})`);
+            }
+            previewId = resolvedAttachmentId;
+            previewNonceB64 = b64Encode(pUp.nonce);
+            previewSha = pUp.sha384Hex;
+            previewPadV = pUp.padV || 1;
+          } finally {
+            if (pUp.fileKey !== fileKey) pUp.fileKey.fill(0);
+          }
+        } else {
+          const pEnc = await acc.client.crypto.encryptAttachmentBlob({
+            plaintext: previewBytes,
+            channelId,
+            attachmentId: resolvedAttachmentId,
+            fileKey,
+            isPreview: true,
+            pad: true,
+          });
+          try {
+            await acc.client.uploadAttachmentPreview(resolvedAttachmentId, pEnc.ciphertext);
+            previewId = resolvedAttachmentId;
+            previewNonceB64 = b64Encode(pEnc.nonce);
+            previewSha = pEnc.sha384Hex;
+            previewPadV = pEnc.padV ?? 1;
+          } finally {
+            if (pEnc.fileKey !== fileKey) pEnc.fileKey.fill(0);
+          }
+        }
+      }
+
+      const meta: AttachmentMeta = {
+        attachment_id: resolvedAttachmentId,
+        filename: file.name.slice(0, 128),
+        mime_type: file.type || "application/octet-stream",
+        size_bytes: file.size,
+        file_key_b64: b64Encode(fileKey),
+        nonce_b64: b64Encode(nonce),
+        sha384_hex: sha384Hex,
+        preview_attachment_id: previewId,
+        preview_nonce_b64: previewNonceB64,
+        preview_sha384_hex: previewSha,
+        pad_v: padV,
+        ...(previewPadV !== undefined ? { preview_pad_v: previewPadV } : {}),
+      };
+      return { suggestP2p: false, meta };
+    } finally {
+      fileKey.fill(0);
+    }
   }
 
   async downloadAndSave(
@@ -252,17 +354,38 @@ export class AttachmentCache {
   ): Promise<void> {
     let plain = this.blobs.get(meta.attachment_id);
     if (!plain) {
-      const ct = await acc.client.downloadAttachment(meta.attachment_id);
-      plain = await acc.client.crypto.decryptAttachmentBlob({
-        ciphertext: ct,
-        channelId,
-        attachmentId: meta.attachment_id,
-        fileKey: b64Decode(meta.file_key_b64),
-        nonce: b64Decode(meta.nonce_b64),
-        isPreview: false,
-        expectedSha384Hex: meta.sha384_hex,
-        padV: meta.pad_v ?? 0,
-      });
+      if (isTauriRuntime() && acc.client.baseUrl) {
+        const baseUrl = acc.client.baseUrl.replace(/\/+$/, "");
+        await streamDownloadAndDecryptAttachmentToPath({
+          url: `${baseUrl}/api/v1/attachments/${encodeURIComponent(meta.attachment_id)}`,
+          authHeader: authHeaderFor(acc),
+          channelId,
+          attachmentId: meta.attachment_id,
+          fileKeyB64: meta.file_key_b64,
+          nonceB64: meta.nonce_b64,
+          isPreview: false,
+          expectedSha384Hex: meta.sha384_hex,
+          padV: meta.pad_v ?? 0,
+          suggestedFilename: sanitizeDownloadFilename(meta.filename),
+        });
+        return;
+      }
+        const ct = await acc.client.downloadAttachment(meta.attachment_id);
+        const fileKey = b64Decode(meta.file_key_b64);
+        try {
+          plain = await acc.client.crypto.decryptAttachmentBlob({
+            ciphertext: ct,
+            channelId,
+            attachmentId: meta.attachment_id,
+            fileKey,
+            nonce: b64Decode(meta.nonce_b64),
+            isPreview: false,
+            expectedSha384Hex: meta.sha384_hex,
+            padV: meta.pad_v ?? 0,
+          });
+        } finally {
+          fileKey.fill(0);
+        }
       if (plain.byteLength <= MAX_ATTACHMENT_CACHE_BYTES) {
         while (this.blobBytes + plain.byteLength > MAX_ATTACHMENT_CACHE_BYTES && this.blobs.size > 0) {
           const oldest = this.blobs.keys().next().value;
@@ -293,17 +416,38 @@ export class AttachmentCache {
     const cached = this.previews.get(meta.attachment_id);
     if (cached) return cached.url;
     try {
-      const ct = await acc.client.downloadAttachmentPreview(meta.preview_attachment_id);
-      const plain = await acc.client.crypto.decryptAttachmentBlob({
-        ciphertext: ct,
-        channelId,
-        attachmentId: meta.preview_attachment_id,
-        fileKey: b64Decode(meta.file_key_b64),
-        nonce: b64Decode(meta.preview_nonce_b64),
-        isPreview: true,
-        expectedSha384Hex: meta.preview_sha384_hex ?? undefined,
-        padV: meta.preview_pad_v ?? 0,
-      });
+      let plain: Uint8Array;
+      if (isTauriRuntime() && acc.client.baseUrl) {
+        const baseUrl = acc.client.baseUrl.replace(/\/+$/, "");
+        plain = await streamDownloadAndDecryptAttachment({
+          url: `${baseUrl}/api/v1/attachments/${encodeURIComponent(meta.preview_attachment_id)}/preview`,
+          authHeader: authHeaderFor(acc),
+          channelId,
+          attachmentId: meta.preview_attachment_id,
+          fileKeyB64: meta.file_key_b64,
+          nonceB64: meta.preview_nonce_b64,
+          isPreview: true,
+          expectedSha384Hex: meta.preview_sha384_hex ?? undefined,
+          padV: meta.preview_pad_v ?? 0,
+        });
+      } else {
+        const ct = await acc.client.downloadAttachmentPreview(meta.preview_attachment_id);
+        const fileKey = b64Decode(meta.file_key_b64);
+        try {
+          plain = await acc.client.crypto.decryptAttachmentBlob({
+            ciphertext: ct,
+            channelId,
+            attachmentId: meta.preview_attachment_id,
+            fileKey,
+            nonce: b64Decode(meta.preview_nonce_b64),
+            isPreview: true,
+            expectedSha384Hex: meta.preview_sha384_hex ?? undefined,
+            padV: meta.preview_pad_v ?? 0,
+          });
+        } finally {
+          fileKey.fill(0);
+        }
+      }
       const mime = isAllowedImageMagic(plain);
       if (!mime || !isSafeImageHeader(plain)) return null;
       // Encode small <=320px previews as data URLs so they can safely sync to pop-out windows.

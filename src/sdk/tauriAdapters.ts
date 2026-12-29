@@ -112,7 +112,7 @@ export function createTauriCryptoProvider(): CampfireCryptoProvider {
       return b64Decode(pt);
     },
     async sigKeygen() {
-      const kp = await invoke<KeypairDto>("pqc_sig_keygen");
+      const kp = await invoke<KeypairDto>("pqc_sig_keygen_handle");
       return {
         publicKey: b64Decode(kp.public_key_b64),
         privateKey: b64Decode(kp.private_key_b64),
@@ -124,7 +124,7 @@ export function createTauriCryptoProvider(): CampfireCryptoProvider {
       );
     },
     async kemKeygen() {
-      const kp = await invoke<KeypairDto>("pqc_kem_keygen");
+      const kp = await invoke<KeypairDto>("pqc_kem_keygen_handle");
       return {
         publicKey: b64Decode(kp.public_key_b64),
         privateKey: b64Decode(kp.private_key_b64),
@@ -233,7 +233,7 @@ export function createTauriCryptoProvider(): CampfireCryptoProvider {
     },
     async unwrapCekEnvelope(params) {
       return b64Decode(
-        await invoke<string>("pqc_unwrap_cek_envelope", {
+        await invoke<string>("pqc_unwrap_cek_envelope_handle", {
           channelId: params.channelId,
           epoch: params.epoch,
           senderDeviceId: params.senderDeviceId,
@@ -295,6 +295,23 @@ export function createTauriCryptoProvider(): CampfireCryptoProvider {
         ciphertextB64: b64Encode(ciphertext),
         sigB64: b64Encode(signature),
       });
+    },
+    async batchVerifyMessageSignatures(items) {
+      if (items.length === 0) return [];
+      const MAX_BATCH = 256;
+      const out: boolean[] = [];
+      for (let i = 0; i < items.length; i += MAX_BATCH) {
+        const chunk = items.slice(i, i + MAX_BATCH).map((it) => ({
+          pub_b64: b64Encode(it.ikSigPub),
+          aad_b64: b64Encode(it.aad),
+          nonce_b64: b64Encode(it.nonce),
+          ciphertext_b64: b64Encode(it.ciphertext),
+          sig_b64: b64Encode(it.signature),
+        }));
+        const res = await invoke<boolean[]>("pqc_batch_verify_messages", { items: chunk });
+        out.push(...res);
+      }
+      return out;
     },
     async deriveMek(cek, channelId, epoch) {
       return b64Decode(
@@ -383,7 +400,7 @@ export function createTauriCryptoProvider(): CampfireCryptoProvider {
     },
     async unwrapVault(key, blob, aad) {
       return b64Decode(
-        await invoke<string>("pqc_unwrap_vault", {
+        await invoke<string>("pqc_unwrap_vault_sealed", {
           keyB64: b64Encode(key),
           blobB64: b64Encode(blob),
           aadB64: b64Encode(aad),
@@ -436,7 +453,7 @@ export function createTauriCryptoProvider(): CampfireCryptoProvider {
 export function createTauriMlkemProvider(): PortableMlkemProvider {
   return {
     async mlkemKeygen() {
-      const kp = await invoke<KeypairDto>("pqc_mlkem_keygen");
+      const kp = await invoke<KeypairDto>("pqc_mlkem_keygen_handle");
       return {
         publicKey: b64Decode(kp.public_key_b64),
         privateKey: b64Decode(kp.private_key_b64),
@@ -458,6 +475,111 @@ export function createTauriMlkemProvider(): PortableMlkemProvider {
           ctB64: b64Encode(ciphertext),
         }),
       );
+    },
+    async x25519Keygen() {
+      const kp = await invoke<KeypairDto>("pqc_x25519_keygen_handle");
+      return {
+        publicKey: b64Decode(kp.public_key_b64),
+        privateKey: b64Decode(kp.private_key_b64),
+      };
+    },
+    async x25519Dh(privateKey, peerPub) {
+      return b64Decode(
+        await invoke<string>("pqc_x25519_dh", {
+          privB64: b64Encode(privateKey),
+          peerPubB64: b64Encode(peerPub),
+        }),
+      );
+    },
+    async spqrDhRatchet(rootKey, localDhPriv, remoteDhPub) {
+      const res = await invoke<{ next_root_key_b64: string; new_chain_key_b64: string }>(
+        "pqc_spqr_dh_ratchet",
+        {
+          rootKeyB64: b64Encode(rootKey),
+          localDhPrivB64: b64Encode(localDhPriv),
+          remoteDhPubB64: b64Encode(remoteDhPub),
+        },
+      );
+      return {
+        nextRootKey: b64Decode(res.next_root_key_b64),
+        newChainKey: b64Decode(res.new_chain_key_b64),
+      };
+    },
+    async spqrPqEncapStep(rootKey, remotePqPub) {
+      const res = await invoke<{
+        kem_ct_b64: string;
+        next_root_key_b64: string;
+        new_chain_key_b64: string;
+      }>("pqc_spqr_pq_encap_step", {
+        rootKeyB64: b64Encode(rootKey),
+        remotePqPubB64: b64Encode(remotePqPub),
+      });
+      return {
+        kemCt: b64Decode(res.kem_ct_b64),
+        nextRootKey: b64Decode(res.next_root_key_b64),
+        newChainKey: b64Decode(res.new_chain_key_b64),
+      };
+    },
+    async spqrPqDecapStep(rootKey, localPqPriv, kemCt) {
+      const res = await invoke<{ next_root_key_b64: string; new_chain_key_b64: string }>(
+        "pqc_spqr_pq_decap_step",
+        {
+          rootKeyB64: b64Encode(rootKey),
+          localPqPrivB64: b64Encode(localPqPriv),
+          kemCtB64: b64Encode(kemCt),
+        },
+      );
+      return {
+        nextRootKey: b64Decode(res.next_root_key_b64),
+        newChainKey: b64Decode(res.new_chain_key_b64),
+      };
+    },
+    async spqrChainStep(chainKey) {
+      const res = await invoke<{ next_chain_key_b64: string; message_key_b64: string }>(
+        "pqc_spqr_chain_step",
+        { chainKeyB64: b64Encode(chainKey) },
+      );
+      return {
+        nextChainKey: b64Decode(res.next_chain_key_b64),
+        messageKey: b64Decode(res.message_key_b64),
+      };
+    },
+    async pqxdhDeriveSkHandle(params) {
+      const h = await invoke<string>("pqc_pqxdh_derive_sk_handle", {
+        dmId: params.dmId,
+        initDeviceId: params.initDeviceId,
+        respDeviceId: params.respDeviceId,
+        spkX25519PrivB64: b64Encode(params.spkX25519Priv),
+        spkMlkemPrivB64: b64Encode(params.spkMlkemPriv),
+        ekX25519PubB64: b64Encode(params.ekX25519Pub),
+        ikX25519PubB64: b64Encode(params.ikX25519Pub),
+        spkKemCtB64: b64Encode(params.spkKemCt),
+        opkX25519PrivB64: params.opkX25519Priv ? b64Encode(params.opkX25519Priv) : null,
+        opkMlkemPrivB64: params.opkMlkemPriv ? b64Encode(params.opkMlkemPriv) : null,
+        opkKemCtB64: params.opkKemCt ? b64Encode(params.opkKemCt) : null,
+      });
+      return b64Decode(h);
+    },
+    async aeadEncrypt(key, nonce, plaintext, aad) {
+      const ct = await invoke<string>("pqc_aead_encrypt", {
+        keyB64: b64Encode(key),
+        nonceB64: b64Encode(nonce),
+        plaintextB64: b64Encode(plaintext),
+        aadB64: b64Encode(aad),
+      });
+      return b64Decode(ct);
+    },
+    async aeadDecrypt(key, nonce, ciphertext, aad) {
+      const pt = await invoke<string>("pqc_aead_decrypt", {
+        keyB64: b64Encode(key),
+        nonceB64: b64Encode(nonce),
+        ciphertextB64: b64Encode(ciphertext),
+        aadB64: b64Encode(aad),
+      });
+      return b64Decode(pt);
+    },
+    async releaseKeyHandle(handle) {
+      await invoke("pqc_key_handle_release", { handleB64: b64Encode(handle) }).catch(() => {});
     },
   };
 }
@@ -513,6 +635,255 @@ export function createTauriFetch(): typeof fetch {
       headers: dto.headers,
     });
   }) as typeof fetch;
+}
+
+interface StreamedUploadResultDto {
+  attachment_id: string;
+  file_key_b64: string;
+  nonce_b64: string;
+  sha384_hex: string;
+  pad_v: number;
+  status: number;
+  server_body: string;
+}
+
+export interface StreamedUploadParams {
+  url: string;
+  authHeader?: string;
+  channelId: string;
+  attachmentId: string;
+  isPreview?: boolean;
+  fileKey?: Uint8Array;
+  pad?: boolean;
+  maxPlaintextBytes?: number;
+  plaintext: Uint8Array;
+}
+
+export interface StreamedUploadResult {
+  attachmentId: string;
+  fileKey: Uint8Array;
+  nonce: Uint8Array;
+  sha384Hex: string;
+  padV: number;
+  status: number;
+  serverBody: string;
+}
+
+export interface StreamedDownloadParams {
+  url: string;
+  authHeader?: string;
+  channelId: string;
+  attachmentId: string;
+  fileKeyB64: string;
+  nonceB64: string;
+  isPreview?: boolean;
+  expectedSha384Hex?: string;
+  padV?: number;
+  maxPlaintextBytes?: number;
+  maxResponseBytes?: number;
+  timeoutMs?: number;
+}
+
+/** Zero-Base64 binary IPC upload: encrypts raw bytes in Rust and streams over PQ-TLS 1.3. */
+export async function streamEncryptAndUploadAttachment(
+  params: StreamedUploadParams,
+): Promise<StreamedUploadResult> {
+  const headers: Record<string, string> = {
+    "x-cf-url": params.url,
+    "x-cf-channel-id": params.channelId,
+    "x-cf-attachment-id": params.attachmentId,
+    "x-cf-is-preview": params.isPreview ? "1" : "0",
+    "x-cf-pad": params.pad === false ? "0" : "1",
+  };
+  if (params.authHeader) {
+    headers["x-cf-auth"] = params.authHeader;
+  }
+  if (params.fileKey) {
+    headers["x-cf-file-key-b64"] = b64Encode(params.fileKey);
+  }
+  if (params.maxPlaintextBytes !== undefined) {
+    headers["x-cf-max-plaintext-bytes"] = String(params.maxPlaintextBytes);
+  }
+  const dto = await invoke<StreamedUploadResultDto>(
+    "net_encrypt_and_upload_attachment",
+    params.plaintext,
+    { headers },
+  );
+  return {
+    attachmentId: dto.attachment_id,
+    fileKey: b64Decode(dto.file_key_b64),
+    nonce: b64Decode(dto.nonce_b64),
+    sha384Hex: dto.sha384_hex,
+    padV: dto.pad_v,
+    status: dto.status,
+    serverBody: dto.server_body,
+  };
+}
+
+/** Zero-Base64 binary IPC download: fetches over PQ-TLS 1.3, decrypts/unpads/verifies in Rust. */
+export async function streamDownloadAndDecryptAttachment(
+  params: StreamedDownloadParams,
+): Promise<Uint8Array> {
+  const buf = await invoke<ArrayBuffer>("net_download_and_decrypt_attachment", {
+    params: {
+      url: params.url,
+      auth_header: params.authHeader ?? null,
+      channel_id: params.channelId,
+      attachment_id: params.attachmentId,
+      file_key_b64: params.fileKeyB64,
+      nonce_b64: params.nonceB64,
+      is_preview: Boolean(params.isPreview),
+      expected_sha384_hex: params.expectedSha384Hex ?? null,
+      pad_v: params.padV ?? 0,
+      max_plaintext_bytes: params.maxPlaintextBytes ?? null,
+      max_response_bytes: params.maxResponseBytes ?? null,
+      timeout_ms: params.timeoutMs ?? null,
+    },
+  });
+  return new Uint8Array(buf);
+}
+
+export async function pqcReleaseKeyHandles(handles: string[]): Promise<void> {
+  for (const h of handles) {
+    if (!h) continue;
+    await invoke("pqc_key_handle_release", { handleB64: h }).catch(() => {});
+  }
+}
+
+export async function clearAllKeyHandles(): Promise<void> {
+  await invoke("pqc_key_handle_clear_all").catch(() => {});
+}
+
+export async function sigKeygenHandle(): Promise<{ publicKey: Uint8Array; privateKey: Uint8Array }> {
+  const kp = await invoke<KeypairDto>("pqc_sig_keygen_handle");
+  return { publicKey: b64Decode(kp.public_key_b64), privateKey: b64Decode(kp.private_key_b64) };
+}
+
+export async function kemKeygenHandle(): Promise<{ publicKey: Uint8Array; privateKey: Uint8Array }> {
+  const kp = await invoke<KeypairDto>("pqc_kem_keygen_handle");
+  return { publicKey: b64Decode(kp.public_key_b64), privateKey: b64Decode(kp.private_key_b64) };
+}
+
+export async function randomCekHandle(): Promise<Uint8Array> {
+  return b64Decode(await invoke<string>("pqc_random_cek_handle"));
+}
+
+export interface PickedFileEntry {
+  token: string;
+  filename: string;
+  size_bytes: number;
+  mime_guess: string;
+  header_b64: string;
+}
+
+export interface PickedSavePathEntry {
+  token: string;
+  filename: string;
+}
+
+export async function pickFileForUpload(maxBytes?: number): Promise<PickedFileEntry | null> {
+  return invoke<PickedFileEntry | null>("fs_pick_file_for_upload", { maxBytes: maxBytes ?? null });
+}
+
+export async function pickSavePath(suggestedFilename: string): Promise<PickedSavePathEntry | null> {
+  return invoke<PickedSavePathEntry | null>("fs_pick_save_path", { suggestedFilename });
+}
+
+export async function readApprovedImageBytes(fileToken: string, maxBytes?: number): Promise<Uint8Array> {
+  const b64 = await invoke<string>("fs_read_approved_image_bytes", { fileToken, maxBytes: maxBytes ?? null });
+  return b64Decode(b64);
+}
+
+export async function streamEncryptAndUploadAttachmentFromPath(params: {
+  fileToken: string;
+  url: string;
+  authHeader?: string;
+  channelId: string;
+  attachmentId: string;
+  isPreview?: boolean;
+  fileKey?: Uint8Array;
+  pad?: boolean;
+  maxPlaintextBytes?: number;
+}): Promise<StreamedUploadResult> {
+  const dto = await invoke<StreamedUploadResultDto>("net_encrypt_and_upload_attachment_from_path", {
+    params: {
+      file_token: params.fileToken,
+      url: params.url,
+      auth_header: params.authHeader ?? null,
+      channel_id: params.channelId,
+      attachment_id: params.attachmentId,
+      is_preview: Boolean(params.isPreview),
+      file_key_b64: params.fileKey ? b64Encode(params.fileKey) : null,
+      pad: params.pad !== false,
+      max_plaintext_bytes: params.maxPlaintextBytes ?? null,
+    },
+  });
+  return {
+    attachmentId: dto.attachment_id,
+    fileKey: b64Decode(dto.file_key_b64),
+    nonce: b64Decode(dto.nonce_b64),
+    sha384Hex: dto.sha384_hex,
+    padV: dto.pad_v,
+    status: dto.status,
+    serverBody: dto.server_body,
+  };
+}
+
+export async function streamDownloadAndDecryptAttachmentToPath(params: {
+  url: string;
+  authHeader?: string;
+  channelId: string;
+  attachmentId: string;
+  fileKeyB64: string;
+  nonceB64: string;
+  isPreview?: boolean;
+  expectedSha384Hex?: string;
+  padV?: number;
+  maxPlaintextBytes?: number;
+  maxResponseBytes?: number;
+  timeoutMs?: number;
+  suggestedFilename?: string;
+  saveToken?: string;
+}): Promise<string | null> {
+  return invoke<string | null>("net_download_and_decrypt_attachment_to_path", {
+    params: {
+      url: params.url,
+      auth_header: params.authHeader ?? null,
+      channel_id: params.channelId,
+      attachment_id: params.attachmentId,
+      file_key_b64: params.fileKeyB64,
+      nonce_b64: params.nonceB64,
+      is_preview: Boolean(params.isPreview),
+      expected_sha384_hex: params.expectedSha384Hex ?? null,
+      pad_v: params.padV ?? 0,
+      max_plaintext_bytes: params.maxPlaintextBytes ?? null,
+      max_response_bytes: params.maxResponseBytes ?? null,
+      timeout_ms: params.timeoutMs ?? null,
+      suggested_filename: params.suggestedFilename ?? null,
+      save_token: params.saveToken ?? null,
+    },
+  });
+}
+
+export async function p2pRecvOpen(params: {
+  transferId: string;
+  suggestedFilename: string;
+  expectedSize: number;
+  expectedSha384: string;
+}): Promise<void> {
+  await invoke("p2p_recv_open", params);
+}
+
+export async function p2pRecvWriteChunk(transferId: string, chunk: Uint8Array): Promise<number> {
+  return invoke<number>("p2p_recv_write_chunk", chunk, { headers: { "x-cf-transfer-id": transferId } });
+}
+
+export async function p2pRecvFinalizeToSave(transferId: string, saveToken?: string): Promise<string | null> {
+  return invoke<string | null>("p2p_recv_finalize_to_save", { transferId, saveToken: saveToken ?? null });
+}
+
+export async function p2pRecvAbort(transferId: string): Promise<void> {
+  await invoke("p2p_recv_abort", { transferId }).catch(() => {});
 }
 
 export function createTauriWsFactory(): WsFactory {

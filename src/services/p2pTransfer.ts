@@ -1,6 +1,23 @@
-import { b64Decode, b64Encode, hexEncode, randomUuid, utf8Decode } from "@campfire/sdk/browser";
+import {
+  b64Decode,
+  b64Encode,
+  hexEncode,
+  randomUuid,
+  selectSafeIceConfig,
+  utf8Decode,
+} from "@campfire/sdk/browser";
+import {
+  p2pRecvAbort,
+  p2pRecvFinalizeToSave,
+  p2pRecvOpen,
+  p2pRecvWriteChunk,
+} from "../sdk/tauriAdapters.ts";
 import { sanitizeDownloadFilename } from "../utils/filename.ts";
 import type { AccountRuntimeState } from "./accountManager";
+
+function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
 
 const P2P_CHUNK_SIZE = 64 * 1024; // 64 KiB CFP2 chunks
 export const MAX_P2P_FILE_BYTES = 256 * 1024 * 1024; // 256 MiB receiver safety cap
@@ -86,6 +103,7 @@ interface ActiveTransfer {
   filename: string;
   sizeBytes: number;
   receivedBytes: number;
+  useDiskStream: boolean;
   queue: ReturnType<typeof createSequentialQueue>;
 }
 
@@ -194,7 +212,15 @@ export class P2pTransferManager {
     const sha384 = hexEncode(await acc.client.crypto.sha384(raw));
 
     const iceServers = await acc.client.getIceServers().catch(() => []);
-    const pc = new RTCPeerConnection({ iceServers: iceServers as RTCIceServer[] });
+    const dmMeta = acc.dms.find((d) => d.dm_id === dmId || d.channel_id === dmId);
+    const iceSel = selectSafeIceConfig(iceServers as any[], dmMeta);
+    if (iceSel.mode === "blocked_no_turn" || !iceSel.rtcConfig) {
+      fileKey.fill(0);
+      throw new Error(
+        "Direct P2P file transfer is blocked on non-peered DMs without a TURN relay to protect your IP. Choose a file under the server upload limit to send encrypted, or ask your server admin to enable a TURN relay.",
+      );
+    }
+    const pc = new RTCPeerConnection(iceSel.rtcConfig as RTCConfiguration);
     const dc = pc.createDataChannel("campfire-p2p-file-v1", { ordered: true });
     dc.binaryType = "arraybuffer";
     dc.bufferedAmountLowThreshold = DC_LOW_WATER_MARK;
@@ -213,6 +239,7 @@ export class P2pTransferManager {
       filename: safeName,
       sizeBytes: file.size,
       receivedBytes: 0,
+      useDiskStream: false,
       queue: createSequentialQueue(),
     };
     this.transfers.set(transferId, tx);
@@ -227,6 +254,10 @@ export class P2pTransferManager {
 
     pc.onicecandidate = (ev) => {
       if (!ev.candidate || tx.cancelled) return;
+      if (iceSel.mode === "relay_only") {
+        const c = String(ev.candidate.candidate || "").toLowerCase();
+        if (!c.includes(" typ relay")) return;
+      }
       void acc.client
         .sendP2pSignalEncrypted({
           dmId,
@@ -327,7 +358,24 @@ export class P2pTransferManager {
 
     const fileKey = b64Decode(offer.fileKeyB64);
     const iceServers = await acc.client.getIceServers().catch(() => []);
-    const pc = new RTCPeerConnection({ iceServers: iceServers as RTCIceServer[] });
+    const dmMeta = acc.dms.find((d) => d.dm_id === offer.dmId || d.channel_id === offer.dmId);
+    const iceSel = selectSafeIceConfig(iceServers as any[], dmMeta);
+    if (iceSel.mode === "blocked_no_turn" || !iceSel.rtcConfig) {
+      fileKey.fill(0);
+      throw new Error(
+        "Direct P2P file receive is blocked on non-peered DMs without a TURN relay to protect your IP. Ask the sender for a smaller encrypted attachment or link, or ask your admin to enable a TURN relay.",
+      );
+    }
+    const pc = new RTCPeerConnection(iceSel.rtcConfig as RTCConfiguration);
+    const useDiskStream = isTauriRuntime();
+    if (useDiskStream) {
+      await p2pRecvOpen({
+        transferId,
+        suggestedFilename: sanitizeDownloadFilename(offer.filename),
+        expectedSize: offer.sizeBytes,
+        expectedSha384: offer.sha384.toLowerCase(),
+      });
+    }
     const tx: ActiveTransfer = {
       pc,
       acc,
@@ -342,6 +390,7 @@ export class P2pTransferManager {
       filename: offer.filename,
       sizeBytes: offer.sizeBytes,
       receivedBytes: 0,
+      useDiskStream,
       queue: createSequentialQueue(),
     };
     this.transfers.set(transferId, tx);
@@ -356,6 +405,10 @@ export class P2pTransferManager {
 
     pc.onicecandidate = (ev) => {
       if (!ev.candidate || tx.cancelled) return;
+      if (iceSel.mode === "relay_only") {
+        const c = String(ev.candidate.candidate || "").toLowerCase();
+        if (!c.includes(" typ relay")) return;
+      }
       void acc.client
         .sendP2pSignalEncrypted({
           dmId: offer.dmId,
@@ -385,7 +438,11 @@ export class P2pTransferManager {
             });
             validateIncomingChunkSize(tx.receivedBytes, plaintext.byteLength, tx.sizeBytes);
             tx.expectedIndex += 1;
-            tx.chunks.push(plaintext);
+            if (tx.useDiskStream) {
+              await p2pRecvWriteChunk(transferId, plaintext);
+            } else {
+              tx.chunks.push(plaintext);
+            }
             tx.receivedBytes += plaintext.byteLength;
             this.emit({
               transferId,
@@ -401,29 +458,32 @@ export class P2pTransferManager {
                   `P2P file size mismatch: expected ${tx.sizeBytes}, received ${tx.receivedBytes}`,
                 );
               }
-              const combined = new Uint8Array(tx.receivedBytes);
-              let off = 0;
-              for (let i = 0; i < tx.chunks.length; i += 1) {
-                const c = tx.chunks[i];
-                combined.set(c, off);
-                off += c.byteLength;
-                // Release chunk reference progressively to limit peak memory overhead.
-                tx.chunks[i] = new Uint8Array(0);
-              }
-              tx.chunks = [];
-              const digest = hexEncode(await acc.client.crypto.sha384(combined));
-              if (digest !== tx.expectedSha384) {
-                throw new Error("P2P file SHA-384 integrity mismatch");
-              }
               const safeName = sanitizeDownloadFilename(tx.filename);
-              const url = URL.createObjectURL(
-                new Blob([combined], { type: "application/octet-stream" }),
-              );
-              const a = document.createElement("a");
-              a.href = url;
-              a.download = safeName;
-              a.click();
-              window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+              if (tx.useDiskStream) {
+                await p2pRecvFinalizeToSave(transferId);
+              } else {
+                const combined = new Uint8Array(tx.receivedBytes);
+                let off = 0;
+                for (let i = 0; i < tx.chunks.length; i += 1) {
+                  const c = tx.chunks[i];
+                  combined.set(c, off);
+                  off += c.byteLength;
+                  tx.chunks[i] = new Uint8Array(0);
+                }
+                tx.chunks = [];
+                const digest = hexEncode(await acc.client.crypto.sha384(combined));
+                if (digest !== tx.expectedSha384) {
+                  throw new Error("P2P file SHA-384 integrity mismatch");
+                }
+                const url = URL.createObjectURL(
+                  new Blob([combined], { type: "application/octet-stream" }),
+                );
+                const a = document.createElement("a");
+                a.href = url;
+                a.download = safeName;
+                a.click();
+                window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+              }
               this.emit({
                 transferId,
                 filename: safeName,
@@ -439,6 +499,9 @@ export class P2pTransferManager {
           } catch (err) {
             tx.cancelled = true;
             tx.chunks = [];
+            if (tx.useDiskStream) {
+              await p2pRecvAbort(transferId);
+            }
             tx.fileKey.fill(0);
             pc.close();
             this.transfers.delete(transferId);
@@ -474,6 +537,9 @@ export class P2pTransferManager {
     } catch (err) {
       tx.cancelled = true;
       tx.chunks = [];
+      if (tx.useDiskStream) {
+        void p2pRecvAbort(transferId);
+      }
       tx.fileKey.fill(0);
       pc.close();
       this.transfers.delete(transferId);

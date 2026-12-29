@@ -1,9 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useState } from "preact/hooks";
-import type { PresenceStatus } from "@campfire/sdk/browser";
+import { useEffect, useRef, useState } from "preact/hooks";
+import type { ContactCard, PresenceStatus, ReachabilityTier } from "@campfire/sdk/browser";
 import { storeSwitchToOsKeyring, storeSwitchToPassphrase } from "../sdk/storeClient";
 import type { AccountRuntimeState } from "../services/accountManager";
 import type { KeystoreStatus, PagerPreferences } from "../types";
+import { formatKeybindFromEvent } from "../utils/chatFormat";
 import { useEscapeKey } from "../utils/modal";
 
 type PrefTab = "appearance" | "tray" | "notifications" | "sounds" | "media" | "security";
@@ -33,7 +34,84 @@ export function PreferencesModal(props: Props) {
   const [newPass, setNewPass] = useState("");
   const [secMsg, setSecMsg] = useState<string | null>(null);
   const [secErr, setSecErr] = useState<string | null>(null);
+  const [capturingKeybind, setCapturingKeybind] = useState<"ptt" | "mute" | null>(null);
+  const [micLevel, setMicLevel] = useState(0);
+  const [micTestActive, setMicTestActive] = useState(false);
+  const micCleanupRef = useRef<(() => void) | null>(null);
+  const [reachabilityMode, setReachabilityMode] = useState<ReachabilityTier>("friends_only");
+  const [selectedAccKey, setSelectedAccKey] = useState<string>("");
+  const [contactCards, setContactCards] = useState<ContactCard[]>([]);
+  const [contactCardUri, setContactCardUri] = useState("");
+  const [contactMsg, setContactMsg] = useState<string | null>(null);
   useEscapeKey(props.onClose);
+
+  const activeSecAccount =
+    props.accounts.find((a) => a.accountKey === selectedAccKey) ?? props.accounts[0] ?? null;
+
+  useEffect(() => {
+    if (tab !== "security" || !activeSecAccount) return;
+    let alive = true;
+    void activeSecAccount.client
+      .listContactCards()
+      .then((list) => {
+        if (alive) setContactCards(Array.isArray(list) ? list : []);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [tab, activeSecAccount?.accountKey]);
+
+  useEffect(() => {
+    if (tab !== "media" && micCleanupRef.current) {
+      micCleanupRef.current();
+      micCleanupRef.current = null;
+      setMicTestActive(false);
+      setMicLevel(0);
+    }
+    return () => {
+      if (micCleanupRef.current) {
+        micCleanupRef.current();
+        micCleanupRef.current = null;
+      }
+    };
+  }, [tab]);
+
+  const toggleMicMeter = async () => {
+    if (micTestActive && micCleanupRef.current) {
+      micCleanupRef.current();
+      micCleanupRef.current = null;
+      setMicTestActive(false);
+      setMicLevel(0);
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const ctx = new AudioContext();
+      const src = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      src.connect(analyser);
+      const data = new Uint8Array(analyser.frequencyBinCount);
+      let alive = true;
+      const tick = () => {
+        if (!alive) return;
+        analyser.getByteFrequencyData(data);
+        const avg = data.reduce((a, b) => a + b, 0) / Math.max(1, data.length);
+        setMicLevel(Math.min(100, Math.round((avg / 128) * 100)));
+        window.requestAnimationFrame(tick);
+      };
+      micCleanupRef.current = () => {
+        alive = false;
+        for (const t of stream.getTracks()) t.stop();
+        void ctx.close().catch(() => {});
+      };
+      setMicTestActive(true);
+      window.requestAnimationFrame(tick);
+    } catch (err) {
+      setMediaErr(String(err));
+    }
+  };
 
   const refreshDevices = async () => {
     const ins = new Set(["Default"]);
@@ -435,6 +513,56 @@ export function PreferencesModal(props: Props) {
                     {videoInputs.map((d) => <option key={d} value={d}>{d}</option>)}
                   </select>
                 </label>
+                <div class="tofu-card">
+                  <div class="row-between">
+                    <span class="tofu-title">Live Mic Level Meter</span>
+                    <button type="button" class="btn" onClick={() => void toggleMicMeter()}>
+                      {micTestActive ? "Stop Mic Test" : "Test Microphone"}
+                    </button>
+                  </div>
+                  <progress max="100" value={micLevel} aria-label="Microphone level" />
+                </div>
+                <div class="tofu-card">
+                  <div class="tofu-title">Voice Hotkeys</div>
+                  <div class="row-between">
+                    <span class="small">Push-to-Talk: <code>{props.prefs.ptt_keybind || "Unbound"}</code></span>
+                    <button
+                      type="button"
+                      class="btn"
+                      onClick={() => setCapturingKeybind(capturingKeybind === "ptt" ? null : "ptt")}
+                      onKeyDown={(e) => {
+                        if (capturingKeybind !== "ptt") return;
+                        e.preventDefault();
+                        const combo = formatKeybindFromEvent(e);
+                        if (combo) {
+                          props.onUpdatePrefs({ ptt_keybind: combo });
+                          setCapturingKeybind(null);
+                        }
+                      }}
+                    >
+                      {capturingKeybind === "ptt" ? "Press key…" : "Bind PTT"}
+                    </button>
+                  </div>
+                  <div class="row-between">
+                    <span class="small">Toggle Mute: <code>{props.prefs.mute_keybind || "Unbound"}</code></span>
+                    <button
+                      type="button"
+                      class="btn"
+                      onClick={() => setCapturingKeybind(capturingKeybind === "mute" ? null : "mute")}
+                      onKeyDown={(e) => {
+                        if (capturingKeybind !== "mute") return;
+                        e.preventDefault();
+                        const combo = formatKeybindFromEvent(e);
+                        if (combo) {
+                          props.onUpdatePrefs({ mute_keybind: combo });
+                          setCapturingKeybind(null);
+                        }
+                      }}
+                    >
+                      {capturingKeybind === "mute" ? "Press key…" : "Bind Mute"}
+                    </button>
+                  </div>
+                </div>
               </>
             )}
 
@@ -490,6 +618,148 @@ export function PreferencesModal(props: Props) {
                   <input type="checkbox" checked={props.prefs.sync_global_presence} onChange={(e) => props.onUpdatePrefs({ sync_global_presence: (e.target as HTMLInputElement).checked })} />
                   <span>Sync global presence across all connected accounts</span>
                 </label>
+
+                {activeSecAccount && (
+                  <div class="tofu-card">
+                    <div class="tofu-title">Reachability & PQ Contact Cards</div>
+                    {props.accounts.length > 1 && (
+                      <label class="field">
+                        <span>Account</span>
+                        <select
+                          value={activeSecAccount.accountKey}
+                          onChange={(e) => setSelectedAccKey((e.target as HTMLSelectElement).value)}
+                        >
+                          {props.accounts.map((a) => (
+                            <option key={a.accountKey} value={a.accountKey}>
+                              {a.payload.username} @ {a.payload.server_name}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
+                    <label class="field">
+                      <span>Who can reach you ({activeSecAccount.payload.username})</span>
+                      <select
+                        value={reachabilityMode}
+                        onChange={(e) => {
+                          const tier = (e.target as HTMLSelectElement).value as ReachabilityTier;
+                          setReachabilityMode(tier);
+                          void activeSecAccount.client
+                            .setReachability(tier)
+                            .then(() => setContactMsg(`Reachability updated to ${tier}.`))
+                            .catch((err: unknown) => setSecErr(String(err)));
+                        }}
+                      >
+                        <option value="friends_only">Friends Only</option>
+                        <option value="peered_servers">Peered Servers</option>
+                        <option value="constellation_servers">Constellation Mesh</option>
+                        <option value="message_requests">Message Requests</option>
+                        <option value="contact_card_only">Contact Card Only</option>
+                      </select>
+                    </label>
+                    <div class="row-start">
+                      <button
+                        type="button"
+                        class="btn"
+                        onClick={() => {
+                          setContactMsg(null);
+                          void activeSecAccount.client
+                            .createContactCard({
+                              label: "Pager Contact Card",
+                              maxUses: 1,
+                              expiresInHours: 24,
+                            })
+                            .then((card) => {
+                              const uri = String(
+                                (card as { uri?: string; contact_card_uri?: string }).uri ??
+                                  (card as { contact_card_uri?: string }).contact_card_uri ??
+                                  "",
+                              );
+                              setContactCardUri(uri);
+                              if (uri) void navigator.clipboard?.writeText(uri).catch(() => {});
+                              setContactMsg(uri ? "Contact Card minted & copied." : "Contact Card created.");
+                              return activeSecAccount.client.listContactCards();
+                            })
+                            .then((list) => {
+                              if (Array.isArray(list)) setContactCards(list);
+                            })
+                            .catch((err: unknown) => setSecErr(String(err)));
+                        }}
+                      >
+                        Mint Contact Card
+                      </button>
+                      {contactCardUri && (
+                        <button
+                          type="button"
+                          class="btn"
+                          onClick={() => {
+                            void navigator.clipboard
+                              ?.writeText(contactCardUri)
+                              .then(() => setContactMsg("Contact Card copied."))
+                              .catch(() => {});
+                          }}
+                        >
+                          Copy URI
+                        </button>
+                      )}
+                    </div>
+                    {contactMsg && <div class="small text-success">{contactMsg}</div>}
+                    {contactCardUri && <code class="small">{contactCardUri}</code>}
+                    {contactCards.length > 0 && (
+                      <div class="stack">
+                        {contactCards.map((c) => {
+                          const cid = String((c as { id?: string }).id ?? "");
+                          const cUri = String(
+                            (c as { uri?: string; contact_card_uri?: string }).uri ??
+                              (c as { contact_card_uri?: string }).contact_card_uri ??
+                              "",
+                          );
+                          return (
+                            <div class="row-between" key={cid || cUri}>
+                              <span class="small muted">
+                                {(c as { label?: string }).label || "Contact Card"}
+                              </span>
+                              <div class="row-start">
+                                {cUri && (
+                                  <button
+                                    type="button"
+                                    class="btn"
+                                    onClick={() => {
+                                      void navigator.clipboard
+                                        ?.writeText(cUri)
+                                        .then(() => setContactMsg("Contact Card copied."))
+                                        .catch(() => {});
+                                    }}
+                                  >
+                                    Copy
+                                  </button>
+                                )}
+                                {cid && (
+                                  <button
+                                    type="button"
+                                    class="btn btn-danger"
+                                    onClick={() => {
+                                      void activeSecAccount.client
+                                        .deleteContactCard(cid)
+                                        .then(() => activeSecAccount.client.listContactCards())
+                                        .then((list) => {
+                                          if (Array.isArray(list)) setContactCards(list);
+                                          setContactMsg("Contact Card revoked.");
+                                        })
+                                        .catch((err: unknown) => setSecErr(String(err)));
+                                    }}
+                                  >
+                                    Revoke
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 <div class="tofu-title">Connected Accounts ({props.accounts.length})</div>
                 {props.accounts.map((acc) => (
