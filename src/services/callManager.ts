@@ -58,6 +58,28 @@ export interface CallManagerDeps {
   getPlatform?: () => Promise<string>;
 }
 
+export function selectPreferredVideoCodec(
+  platform: string,
+  availableCodecs?: readonly string[],
+): "h264" | "vp8" {
+  const normPlatform = (platform || "").trim().toLowerCase();
+  const normalized = (availableCodecs ?? [])
+    .map((c) => c.trim().toLowerCase())
+    .filter((c): c is "h264" | "vp8" => c === "h264" || c === "vp8");
+  const hasList = normalized.length > 0;
+  const preferH264 = normPlatform === "windows" || normPlatform === "macos";
+  if (preferH264) {
+    if (hasList && !normalized.includes("h264") && normalized.includes("vp8")) {
+      return "vp8";
+    }
+    return "h264";
+  }
+  if (hasList && !normalized.includes("vp8") && normalized.includes("h264")) {
+    return "h264";
+  }
+  return "vp8";
+}
+
 export class CallManager {
   private readonly lkLoader: () => Promise<any>;
   private readonly createWorkerFn: () => Worker | null | Promise<Worker | null>;
@@ -68,7 +90,6 @@ export class CallManager {
   private proxyId: string | null = null;
   private active: ActiveCallState | null = null;
   private preferredOutput = "Default";
-  private outputRouteTimer: number | null = null;
   private cleaningUp = false;
   private listeners = new Set<(state: ActiveCallState | null) => void>();
 
@@ -121,14 +142,23 @@ export class CallManager {
     await this.invokeFn("media_apply_output_device", { labelOrId }).catch(() => {});
   }
 
-  private scheduleOutputRoute(labelOrId?: string): void {
+  private applyBrowserOutputDevice(labelOrId?: string): void {
     const target = labelOrId ?? this.preferredOutput;
-    void this.applyOutputDevice(target);
-    if (this.outputRouteTimer !== null) window.clearTimeout(this.outputRouteTimer);
-    this.outputRouteTimer = window.setTimeout(() => {
-      this.outputRouteTimer = null;
-      void this.applyOutputDevice(this.preferredOutput);
-    }, 450);
+    if (!target || target === "Default" || !this.room) return;
+    if (typeof navigator !== "undefined" && navigator.mediaDevices?.enumerateDevices) {
+      void navigator.mediaDevices
+        .enumerateDevices()
+        .then((devices) => {
+          const match = devices.find(
+            (d) => d.kind === "audiooutput" && (d.label === target || d.deviceId === target),
+          );
+          if (match?.deviceId && this.room) {
+            return this.room.switchActiveDevice("audiooutput", match.deviceId);
+          }
+          return undefined;
+        })
+        .catch(() => {});
+    }
   }
 
   onChange(fn: (state: ActiveCallState | null) => void): () => void {
@@ -252,6 +282,7 @@ export class CallManager {
 
       const platform = (await this.getPlatformFn()).toLowerCase();
       const enableModernWebRtc = platform === "windows" || platform === "macos";
+      const preferredVideoCodec = selectPreferredVideoCodec(platform);
       const room = new lk.Room({
         e2ee: { keyProvider, worker },
         adaptiveStream: false,
@@ -260,6 +291,7 @@ export class CallManager {
         publishDefaults: {
           simulcast: enableModernWebRtc,
           backupCodec: false,
+          videoCodec: preferredVideoCodec,
           dtx: enableModernWebRtc,
           red: false,
         },
@@ -272,7 +304,7 @@ export class CallManager {
       room.on(lk.RoomEvent.TrackSubscribed, (track: { kind?: string }) => {
         this.syncParticipants();
         if (track?.kind === "audio" && this.preferredOutput && this.preferredOutput !== "Default") {
-          this.scheduleOutputRoute(this.preferredOutput);
+          this.applyBrowserOutputDevice(this.preferredOutput);
         }
       });
       room.on(lk.RoomEvent.TrackUnsubscribed, () => this.syncParticipants());
@@ -327,7 +359,7 @@ export class CallManager {
         await applyByLabel("videoinput", preferredDevices.video);
       }
       if (this.preferredOutput && this.preferredOutput !== "Default") {
-        this.scheduleOutputRoute(this.preferredOutput);
+        void this.applyOutputDevice(this.preferredOutput);
       }
 
       let micMuted = false;
@@ -418,10 +450,6 @@ export class CallManager {
     if (this.cleaningUp) return;
     this.cleaningUp = true;
     try {
-      if (this.outputRouteTimer !== null) {
-        window.clearTimeout(this.outputRouteTimer);
-        this.outputRouteTimer = null;
-      }
       if (this.room) {
         const r = this.room;
         this.room = null;
