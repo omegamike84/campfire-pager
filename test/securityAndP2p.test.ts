@@ -15,6 +15,9 @@ test("sanitizeDownloadFilename strips traversal, bidi/control, leading dots, res
   assert.equal(sanitizeDownloadFilename("nul"), "_nul");
   assert.equal(sanitizeDownloadFilename("   ...   "), "download.bin");
   assert.equal(sanitizeDownloadFilename("trailing. ."), "trailing");
+  assert.equal(sanitizeDownloadFilename("a\u2019;calc;\u2019.txt"), "a_;calc;_.txt");
+  assert.equal(sanitizeDownloadFilename("a\u2018+$(calc)+\u2018.txt"), "a_+_(calc)+_.txt");
+  assert.equal(sanitizeDownloadFilename("a`id`$'x'.txt"), "a_id___x_.txt");
 
   const longName = `${"a".repeat(200)}.tar.gz`;
   const sanitized = sanitizeDownloadFilename(longName);

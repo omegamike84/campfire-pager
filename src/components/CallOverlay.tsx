@@ -17,7 +17,13 @@ interface Props {
   onPopOut?: () => void;
 }
 
-function Tile({ tile }: { tile: CallParticipantTile }) {
+function Tile({
+  tile,
+  outputDeviceId,
+}: {
+  tile: CallParticipantTile;
+  outputDeviceId?: string;
+}) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
 
@@ -28,10 +34,15 @@ function Tile({ tile }: { tile: CallParticipantTile }) {
   }, [tile.videoTrack]);
 
   useEffect(() => {
-    if (audioRef.current && !tile.isLocal) {
-      audioRef.current.srcObject = tile.audioTrack ? new MediaStream([tile.audioTrack]) : null;
+    const el = audioRef.current;
+    if (!el || tile.isLocal) return;
+    el.srcObject = tile.audioTrack ? new MediaStream([tile.audioTrack]) : null;
+    const elAny = el as HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> };
+    if (typeof elAny.setSinkId === "function" && outputDeviceId !== undefined) {
+      const sinkId = !outputDeviceId || outputDeviceId === "Default" ? "" : outputDeviceId;
+      void elAny.setSinkId(sinkId).catch(() => {});
     }
-  }, [tile.audioTrack, tile.isLocal]);
+  }, [tile.audioTrack, tile.isLocal, outputDeviceId]);
 
   return (
     <div class="call-tile">
@@ -190,7 +201,7 @@ export function CallOverlay({ call, preferredDevices, onToggleMic, onToggleCam, 
       )}
       <div class="call-tiles">
         {call.participants.map((p) => (
-          <Tile key={p.identity} tile={p} />
+          <Tile key={p.identity} tile={p} outputDeviceId={call.preferredOutputDeviceId} />
         ))}
       </div>
     </div>

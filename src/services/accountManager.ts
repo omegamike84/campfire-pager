@@ -117,11 +117,98 @@ export class AccountManager {
   private reconnectAttempts = new Map<string, number>();
   private connectedOnce = new Set<string>();
   private refreshTimers = new Map<string, number>();
+  private lastWsFrameAt = new Map<string, number>();
+  private wakeProbeTimers = new Map<string, number>();
+  private lifecycleAttached = false;
   private pingTimer: number | null = null;
   private listeners = new Set<(ev: ManagerEvent) => void>();
+  private inflightPrekeyReplenish = new Map<string, Promise<void>>();
+  private persistQueues = new Map<string, Promise<void>>();
+  private wsConvQueues = new Map<string, Promise<void>>();
   private globalPresence: PresenceStatus = "online";
   private syncGlobalPresence = true;
   private disposed = false;
+
+  private enqueueSerial(
+    map: Map<string, Promise<void>>,
+    key: string,
+    task: () => Promise<void>,
+  ): Promise<void> {
+    const prev = map.get(key) ?? Promise.resolve();
+    const run = prev.catch(() => {}).then(task);
+    map.set(key, run);
+    void run.finally(() => {
+      if (map.get(key) === run) map.delete(key);
+    });
+    return run;
+  }
+
+  async replenishPrekeysIfLow(accountKey: string): Promise<void> {
+    const existingPromise = this.inflightPrekeyReplenish.get(accountKey);
+    if (existingPromise) return existingPromise;
+    const work = (async () => {
+      const acc = this.accounts.get(accountKey);
+      if (!acc || !acc.enabled || this.disposed) return;
+      try {
+        const countResp = await acc.client.getPrekeyCount();
+        const opkCount = Number(
+          countResp.opk_remaining ??
+            countResp.one_time_prekey_count ??
+            countResp.opk_count ??
+            countResp.count ??
+            0,
+        );
+        const hasSpk = Boolean(countResp.has_signed_prekey ?? countResp.signed_prekey_id);
+        if (hasSpk && opkCount >= 20) return;
+        const existing = acc.payload.prekey_state as
+          | {
+              signed_prekey_id?: number;
+              next_opk_id?: number;
+              spk_x25519_priv_b64?: string;
+              spk_mlkem_priv_b64?: string;
+              one_time_prekeys?: Record<string, unknown>;
+            }
+          | undefined;
+        const signedPrekeyId =
+          hasSpk && existing?.signed_prekey_id
+            ? existing.signed_prekey_id
+            : (Number(existing?.signed_prekey_id ?? 0) + 1) || 1;
+        const startOpkId = Number(existing?.next_opk_id ?? 1);
+        const { uploadPayload, localState } = await acc.client.generatePrekeyBundlePayload(
+          this.mlkem,
+          { signedPrekeyId, opkCount: 32, startOpkId },
+        );
+        await acc.client.uploadPrekeys(uploadPayload);
+        const mergedOpks = {
+          ...(existing?.one_time_prekeys && typeof existing.one_time_prekeys === "object"
+            ? existing.one_time_prekeys
+            : {}),
+          ...((localState as { one_time_prekeys?: Record<string, unknown> }).one_time_prekeys ?? {}),
+        };
+        acc.payload.prekey_state = {
+          ...(hasSpk && existing?.spk_x25519_priv_b64 ? existing : {}),
+          ...localState,
+          ...(hasSpk && existing?.spk_x25519_priv_b64
+            ? {
+                spk_x25519_priv_b64: existing.spk_x25519_priv_b64,
+                spk_mlkem_priv_b64: existing.spk_mlkem_priv_b64,
+              }
+            : {}),
+          one_time_prekeys: mergedOpks,
+          next_opk_id: startOpkId + 32,
+        };
+        await this.persistAccount(accountKey);
+      } catch {
+        // Fail-soft when server does not support prekeys or is temporarily unavailable.
+      }
+    })();
+    this.inflightPrekeyReplenish.set(accountKey, work);
+    try {
+      await work;
+    } finally {
+      this.inflightPrekeyReplenish.delete(accountKey);
+    }
+  }
 
   onEvent(listener: (ev: ManagerEvent) => void): () => void {
     this.listeners.add(listener);
@@ -248,7 +335,7 @@ export class AccountManager {
       if (!pkState || !pkState.spk_x25519_priv_b64 || !pkState.spk_mlkem_priv_b64) {
         return null;
       }
-      const { ratchet } = await respondPortablePqxdh({
+      const { ratchet, consumedOpkId } = await respondPortablePqxdh({
         dmId: channelId,
         localPrekeyState: pkState,
         pqxdhInit: pqxdhInit as PqxdhInitMetadata,
@@ -256,15 +343,10 @@ export class AccountManager {
       });
       const normCid = channelId.trim().toLowerCase();
       (liveAcc?.dmRatchets ?? dmRatchets).set(normCid, ratchet);
-      if (liveAcc) {
-        liveAcc.payload.dm_ratchet_states = this.exportDmRatchetStates(liveAcc);
-        void storeUpsertAccount(
-          accKey,
-          liveAcc.payload.server_url,
-          liveAcc.payload.username,
-          liveAcc.enabled,
-          liveAcc.payload,
-        ).catch(() => {});
+      // Persist deleted OPK & new responder ratchet immediately so replays cannot succeed.
+      void this.persistAccount(accKey).catch(() => {});
+      if (consumedOpkId !== null) {
+        void this.replenishPrekeysIfLow(accKey).catch(() => {});
       }
       return ratchet;
     });
@@ -359,6 +441,7 @@ export class AccountManager {
       }
     }
     this.accounts.delete(accountKey);
+    this.persistQueues.delete(accountKey);
     await storeDeleteAccount(accountKey);
     this.emit({ type: "accounts_changed" });
   }
@@ -378,30 +461,118 @@ export class AccountManager {
   }
 
   async persistAccount(accountKey: string): Promise<void> {
-    const acc = this.accounts.get(accountKey);
-    if (!acc) return;
-    acc.payload.access_token = acc.client.getAccessToken();
-    acc.payload.refresh_token = acc.client.getRefreshToken();
-    acc.payload.cek_keyring = acc.client.exportKeyring();
-    acc.payload.dm_ratchet_states = this.exportDmRatchetStates(acc);
-    await storeUpsertAccount(
-      accountKey,
-      acc.payload.server_url,
-      acc.payload.username,
-      acc.enabled,
-      acc.payload,
-    );
+    return this.enqueueSerial(this.persistQueues, accountKey, async () => {
+      const acc = this.accounts.get(accountKey);
+      if (!acc) return;
+      acc.payload.access_token = acc.client.getAccessToken();
+      acc.payload.refresh_token = acc.client.getRefreshToken();
+      acc.payload.cek_keyring = acc.client.exportKeyring();
+      acc.payload.dm_ratchet_states = this.exportDmRatchetStates(acc);
+      acc.payload.treekem_states = acc.client.exportTreekemStates();
+      await storeUpsertAccount(
+        accountKey,
+        acc.payload.server_url,
+        acc.payload.username,
+        acc.enabled,
+        acc.payload,
+      );
+    });
+  }
+
+  private readonly handleNetworkOrResume = (): void => {
+    if (this.disposed) return;
+    const probeStartedAt = Date.now();
+    for (const [accountKey, acc] of this.accounts.entries()) {
+      if (!acc.enabled || acc.connection === "auth_required") continue;
+      if (acc.connection === "reconnecting") {
+        const prev = this.reconnectTimers.get(accountKey);
+        if (prev !== undefined) {
+          window.clearTimeout(prev);
+          this.reconnectTimers.delete(accountKey);
+        }
+        void this.startAccountSession(accountKey);
+        continue;
+      }
+      if (acc.connection === "connected") {
+        try {
+          acc.client.sendWsPing();
+        } catch {
+          this.forceReconnectDeadSocket(accountKey);
+          continue;
+        }
+        const prevProbe = this.wakeProbeTimers.get(accountKey);
+        if (prevProbe !== undefined) window.clearTimeout(prevProbe);
+        const timer = window.setTimeout(() => {
+          this.wakeProbeTimers.delete(accountKey);
+          const cur = this.accounts.get(accountKey);
+          if (!cur || !cur.enabled || cur.connection !== "connected" || this.disposed) return;
+          if ((this.lastWsFrameAt.get(accountKey) ?? 0) < probeStartedAt) {
+            this.forceReconnectDeadSocket(accountKey);
+          }
+        }, 5_000);
+        this.wakeProbeTimers.set(accountKey, timer);
+      }
+    }
+  };
+
+  private readonly handleVisibilityChange = (): void => {
+    if (typeof document !== "undefined" && document.visibilityState === "visible") {
+      this.handleNetworkOrResume();
+    }
+  };
+
+  private attachLifecycleListeners(): void {
+    if (this.lifecycleAttached) return;
+    this.lifecycleAttached = true;
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("online", this.handleNetworkOrResume);
+    }
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("visibilitychange", this.handleVisibilityChange);
+    }
+  }
+
+  private detachLifecycleListeners(): void {
+    if (!this.lifecycleAttached) return;
+    this.lifecycleAttached = false;
+    if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+      window.removeEventListener("online", this.handleNetworkOrResume);
+    }
+    if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+      document.removeEventListener("visibilitychange", this.handleVisibilityChange);
+    }
+  }
+
+  private forceReconnectDeadSocket(accountKey: string): void {
+    const ws = this.wsMap.get(accountKey);
+    if (ws) {
+      try {
+        ws.close(1006, "pong_timeout");
+      } catch {
+        this.wsMap.delete(accountKey);
+        this.scheduleReconnect(accountKey);
+      }
+      return;
+    }
+    this.scheduleReconnect(accountKey);
   }
 
   private startPingLoop(): void {
+    this.attachLifecycleListeners();
     if (this.pingTimer !== null) window.clearInterval(this.pingTimer);
     this.pingTimer = window.setInterval(() => {
-      for (const acc of this.accounts.values()) {
+      const now = Date.now();
+      for (const [accountKey, acc] of this.accounts.entries()) {
         if (acc.connection === "connected") {
+          const last = this.lastWsFrameAt.get(accountKey) ?? 0;
+          if (last > 0 && now - last > 65_000) {
+            this.forceReconnectDeadSocket(accountKey);
+            continue;
+          }
           try {
             acc.client.sendWsPing();
           } catch {
-            // socket may be closing
+            this.forceReconnectDeadSocket(accountKey);
           }
         }
       }
@@ -419,6 +590,12 @@ export class AccountManager {
       window.clearTimeout(rft);
       this.refreshTimers.delete(accountKey);
     }
+    const wpt = this.wakeProbeTimers.get(accountKey);
+    if (wpt !== undefined) {
+      window.clearTimeout(wpt);
+      this.wakeProbeTimers.delete(accountKey);
+    }
+    this.lastWsFrameAt.delete(accountKey);
     const ws = this.wsMap.get(accountKey);
     if (ws) {
       try {
@@ -725,7 +902,28 @@ export class AccountManager {
 
     const ws = acc.client.connectWs(
       (event) => {
-        void this.handleWsEvent(accountKey, event);
+        this.lastWsFrameAt.set(accountKey, Date.now());
+        const evType = String(event?.type ?? "");
+        const pl =
+          event?.payload && typeof event.payload === "object"
+            ? (event.payload as Record<string, any>)
+            : event;
+        const cid = String(pl?.channel_id ?? pl?.dm_id ?? event?.channel_id ?? "");
+        if (
+          cid &&
+          (evType === "message_created" ||
+            evType === "message_edited" ||
+            evType === "new_message" ||
+            evType === "treekem_commit")
+        ) {
+          void this.enqueueSerial(
+            this.wsConvQueues,
+            `${accountKey}::${cid.toLowerCase()}`,
+            () => this.handleWsEvent(accountKey, event),
+          );
+        } else {
+          void this.handleWsEvent(accountKey, event);
+        }
       },
       {
         onClose: () => {
@@ -789,6 +987,7 @@ export class AccountManager {
     const payload = (frame.payload && typeof frame.payload === "object" ? frame.payload : frame) as Record<string, any>;
 
     if (type === "auth_ok") {
+      this.lastWsFrameAt.set(accountKey, Date.now());
       const isReconnect = this.connectedOnce.has(accountKey);
       this.connectedOnce.add(accountKey);
       this.reconnectAttempts.set(accountKey, 0);
@@ -804,6 +1003,10 @@ export class AccountManager {
       }
       this.emit({ type: "session_ready", accountKey, isReconnect });
       this.emit({ type: "accounts_changed" });
+      return;
+    }
+
+    if (type === "pong") {
       return;
     }
 
@@ -1302,10 +1505,19 @@ export class AccountManager {
 
   dispose(): void {
     this.disposed = true;
+    this.detachLifecycleListeners();
     if (this.pingTimer !== null) {
       window.clearInterval(this.pingTimer);
       this.pingTimer = null;
     }
+    for (const timer of this.wakeProbeTimers.values()) {
+      window.clearTimeout(timer);
+    }
+    this.wakeProbeTimers.clear();
+    this.lastWsFrameAt.clear();
+    this.inflightPrekeyReplenish.clear();
+    this.persistQueues.clear();
+    this.wsConvQueues.clear();
     for (const key of [...this.accounts.keys()]) {
       this.stopAccountTimersAndWs(key);
       const acc = this.accounts.get(key);

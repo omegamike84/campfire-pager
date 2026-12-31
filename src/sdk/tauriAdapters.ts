@@ -93,6 +93,19 @@ export function createTauriCryptoProvider(): CampfireCryptoProvider {
     async sha384(data) {
       return b64Decode(await invoke<string>("pqc_sha384", { dataB64: b64Encode(data) }));
     },
+    async hkdfSha384(ikm, salt, info, length) {
+      return b64Decode(
+        await invoke<string>("pqc_hkdf_sha384", {
+          ikmB64: b64Encode(ikm),
+          saltB64: b64Encode(salt),
+          infoB64: b64Encode(info),
+          length,
+        }),
+      );
+    },
+    async releaseKeyHandle(handle) {
+      await invoke("pqc_key_handle_release", { handleB64: b64Encode(handle) }).catch(() => {});
+    },
     async aeadEncrypt(key, nonce, plaintext, aad) {
       const ct = await invoke<string>("pqc_aead_encrypt", {
         keyB64: b64Encode(key),
@@ -110,6 +123,9 @@ export function createTauriCryptoProvider(): CampfireCryptoProvider {
         aadB64: b64Encode(aad ?? new Uint8Array(0)),
       });
       return b64Decode(pt);
+    },
+    async randomCek() {
+      return b64Decode(await invoke<string>("pqc_random_cek_handle"));
     },
     async sigKeygen() {
       const kp = await invoke<KeypairDto>("pqc_sig_keygen_handle");

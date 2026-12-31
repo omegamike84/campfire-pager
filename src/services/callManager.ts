@@ -41,6 +41,7 @@ export interface ActiveCallState {
   e2eeActive: boolean;
   micMuted: boolean;
   camEnabled: boolean;
+  preferredOutputDeviceId?: string;
   participants: CallParticipantTile[];
 }
 
@@ -54,12 +55,14 @@ export interface CallManagerDeps {
   lkLoader?: () => Promise<any>;
   createWorker?: () => Worker | null | Promise<Worker | null>;
   invokeFn?: typeof invoke;
+  getPlatform?: () => Promise<string>;
 }
 
 export class CallManager {
   private readonly lkLoader: () => Promise<any>;
   private readonly createWorkerFn: () => Worker | null | Promise<Worker | null>;
   private readonly invokeFn: typeof invoke;
+  private readonly getPlatformFn: () => Promise<string>;
   private room: Room | null = null;
   private worker: Worker | null = null;
   private proxyId: string | null = null;
@@ -80,17 +83,40 @@ export class CallManager {
         return new WorkerCtor();
       });
     this.invokeFn = deps.invokeFn ?? invoke;
+    this.getPlatformFn =
+      deps.getPlatform ??
+      (async () => {
+        if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+          try {
+            const caps = (await this.invokeFn("media_native_capabilities")) as {
+              platform?: string;
+            } | null;
+            return String(caps?.platform || "linux").toLowerCase();
+          } catch {
+            return "linux";
+          }
+        }
+        return "linux";
+      });
   }
 
   private async applyOutputDevice(labelOrId?: string): Promise<void> {
     if (!labelOrId) return;
     this.preferredOutput = labelOrId;
-    if (this.room && labelOrId !== "Default" && navigator.mediaDevices?.enumerateDevices) {
+    let resolvedId = labelOrId;
+    if (labelOrId !== "Default" && typeof navigator !== "undefined" && navigator.mediaDevices?.enumerateDevices) {
       const devices = await navigator.mediaDevices.enumerateDevices().catch(() => []);
       const match = devices.find((d) => d.kind === "audiooutput" && (d.label === labelOrId || d.deviceId === labelOrId));
       if (match?.deviceId) {
-        await this.room.switchActiveDevice("audiooutput", match.deviceId).catch(() => {});
+        resolvedId = match.deviceId;
+        if (this.room) {
+          await this.room.switchActiveDevice("audiooutput", match.deviceId).catch(() => {});
+        }
       }
+    }
+    if (this.active) {
+      this.active.preferredOutputDeviceId = resolvedId;
+      this.emit();
     }
     await this.invokeFn("media_apply_output_device", { labelOrId }).catch(() => {});
   }
@@ -224,15 +250,17 @@ export class CallManager {
       mekCopy.fill(0);
       mek.fill(0);
 
+      const platform = (await this.getPlatformFn()).toLowerCase();
+      const enableModernWebRtc = platform === "windows" || platform === "macos";
       const room = new lk.Room({
         e2ee: { keyProvider, worker },
         adaptiveStream: false,
-        dynacast: false,
+        dynacast: enableModernWebRtc,
         singlePeerConnection: false,
         publishDefaults: {
-          simulcast: false,
+          simulcast: enableModernWebRtc,
           backupCodec: false,
-          dtx: false,
+          dtx: enableModernWebRtc,
           red: false,
         },
         ...(relayRtcConfig ? { rtcConfig: relayRtcConfig } : {}),
@@ -346,6 +374,10 @@ export class CallManager {
     if (!deviceId) return;
     if (kind === "audiooutput") {
       this.preferredOutput = label || deviceId;
+      if (this.active) {
+        this.active.preferredOutputDeviceId = deviceId;
+        this.emit();
+      }
       if (this.room) {
         await this.room.switchActiveDevice("audiooutput", deviceId).catch(() => {});
       }

@@ -29,8 +29,11 @@ export async function maybeNotify(
     }
     if (!granted) return;
 
-    const screenLocked = await invoke<boolean>("is_screen_locked").catch(() => false);
-    const hidePreviews = prefs.hide_notification_previews || screenLocked;
+    let hidePreviews = prefs.hide_notification_previews;
+    if (!hidePreviews) {
+      const screenLocked = await invoke<boolean>("is_screen_locked").catch(() => false);
+      hidePreviews = Boolean(screenLocked);
+    }
 
     const preview = hidePreviews
       ? kind === "call"
