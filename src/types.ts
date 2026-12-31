@@ -158,6 +158,7 @@ export interface ConversationRef {
   kind: "dm" | "group_dm" | "channel";
   title: string;
   serverName: string;
+  channelKind?: string;
   peerUserId?: string;
   peerHandle?: string;
   metaContactId?: string;

@@ -40,6 +40,11 @@ import {
 } from "../sdk/storeClient";
 import type { CachedMessage, ConnectionState, PersistedAccountPayload } from "../types";
 
+export interface VideoChannelOccupant {
+  userId: string;
+  name: string;
+}
+
 export interface AccountRuntimeState {
   accountKey: string;
   payload: PersistedAccountPayload;
@@ -51,6 +56,7 @@ export interface AccountRuntimeState {
   friends: FriendEntry[];
   dms: DmThread[];
   channels: Channel[];
+  channelOccupants: Map<string, VideoChannelOccupant[]>;
   readStates: Map<string, ReadState>;
   dmRatchets: Map<string, PortableSpqrDoubleRatchet>;
   missingHistoricalKeysNotice: boolean;
@@ -175,6 +181,7 @@ export class AccountManager {
         friends: [],
         dms: [],
         channels: [],
+        channelOccupants: new Map(),
         readStates: new Map(),
         dmRatchets,
         missingHistoricalKeysNotice: false,
@@ -311,6 +318,7 @@ export class AccountManager {
       friends: [],
       dms: [],
       channels: [],
+      channelOccupants: new Map(),
       readStates: new Map(),
       dmRatchets: new Map(),
       missingHistoricalKeysNotice: Boolean(options.missingHistoricalKeys),
@@ -533,6 +541,7 @@ export class AccountManager {
       dm = acc.dms.find((d) => d.channel_id === channelId);
     } else {
       acc.channels = await acc.client.listChannels().catch(() => acc.channels);
+      this.hydrateChannelOccupants(acc, acc.channels);
       ch = acc.channels.find((c) => c.id === channelId);
       if (!ch) {
         acc.dms = await acc.client.listDms().catch(() => acc.dms);
@@ -690,6 +699,7 @@ export class AccountManager {
     acc.friends = friends;
     acc.dms = dms;
     acc.channels = channels;
+    this.hydrateChannelOccupants(acc, channels);
     acc.readStates = new Map(readStates.map((r) => [r.channel_id, r]));
 
     await this.decryptGroupDmNames(acc);
@@ -1005,6 +1015,37 @@ export class AccountManager {
       return;
     }
 
+    if (type === "occupancy_update") {
+      const channelId = String(payload.channel_id ?? "");
+      if (!channelId) return;
+      const ch = acc.channels.find((c) => c.id.toLowerCase() === channelId.toLowerCase());
+      const occCount = Number(payload.occupant_count);
+      if (ch && Number.isFinite(occCount)) {
+        (ch as Channel & { occupant_count?: number }).occupant_count = occCount;
+      }
+      const keyId = ch?.id ?? channelId;
+      if (Array.isArray(payload.occupants)) {
+        const nextOcc: VideoChannelOccupant[] = [];
+        for (const raw of payload.occupants) {
+          if (!raw || typeof raw !== "object") continue;
+          const rec = raw as Record<string, unknown>;
+          const uid = String(rec.user_id ?? "").trim();
+          if (!uid) continue;
+          const name = String(rec.display_name ?? rec.username ?? "").replace(/\s+/g, " ").trim();
+          nextOcc.push({ userId: uid, name });
+        }
+        if (nextOcc.length > 0) {
+          acc.channelOccupants.set(keyId, nextOcc);
+        } else {
+          acc.channelOccupants.delete(keyId);
+        }
+      } else if (Number.isFinite(occCount) && occCount <= 0) {
+        acc.channelOccupants.delete(keyId);
+      }
+      this.emit({ type: "accounts_changed" });
+      return;
+    }
+
     if (type === "retention_updated") {
       const channelId = String(payload.channel_id ?? "").toLowerCase();
       const dm = acc.dms.find((d) => d.channel_id.toLowerCase() === channelId);
@@ -1073,6 +1114,36 @@ export class AccountManager {
         action: String(payload.action ?? ""),
         shortcode: String(payload.shortcode ?? ""),
       });
+    }
+  }
+
+  private hydrateChannelOccupants(acc: AccountRuntimeState, channels: Channel[]): void {
+    for (const ch of channels) {
+      if (ch.type !== "video" && ch.type !== "voice") {
+        acc.channelOccupants.delete(ch.id);
+        continue;
+      }
+      const ext = ch as Channel & {
+        occupant_count?: number;
+        occupants?: Array<{ user_id?: unknown; display_name?: unknown; username?: unknown }>;
+      };
+      if (Array.isArray(ext.occupants)) {
+        const nextOcc: VideoChannelOccupant[] = [];
+        for (const raw of ext.occupants) {
+          if (!raw || typeof raw !== "object") continue;
+          const uid = String(raw.user_id ?? "").trim();
+          if (!uid) continue;
+          const name = String(raw.display_name ?? raw.username ?? "").replace(/\s+/g, " ").trim();
+          nextOcc.push({ userId: uid, name });
+        }
+        if (nextOcc.length > 0) {
+          acc.channelOccupants.set(ch.id, nextOcc);
+        } else {
+          acc.channelOccupants.delete(ch.id);
+        }
+      } else if (Number(ext.occupant_count) === 0) {
+        acc.channelOccupants.delete(ch.id);
+      }
     }
   }
 

@@ -60,9 +60,9 @@ fn main() {
         .on_permission_request(|webview, kind| {
             if webview.label() == "main" {
                 match kind {
-                    PermissionKind::Microphone | PermissionKind::Camera => {
-                        PermissionResponse::Allow
-                    }
+                    PermissionKind::Microphone
+                    | PermissionKind::Camera
+                    | PermissionKind::DisplayCapture => PermissionResponse::Allow,
                     _ => PermissionResponse::Deny,
                 }
             } else {

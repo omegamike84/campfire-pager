@@ -50,14 +50,37 @@ export interface PreferredMediaDevices {
   video?: string;
 }
 
+export interface CallManagerDeps {
+  lkLoader?: () => Promise<any>;
+  createWorker?: () => Worker | null | Promise<Worker | null>;
+  invokeFn?: typeof invoke;
+}
+
 export class CallManager {
+  private readonly lkLoader: () => Promise<any>;
+  private readonly createWorkerFn: () => Worker | null | Promise<Worker | null>;
+  private readonly invokeFn: typeof invoke;
   private room: Room | null = null;
   private worker: Worker | null = null;
   private proxyId: string | null = null;
   private active: ActiveCallState | null = null;
   private preferredOutput = "Default";
   private outputRouteTimer: number | null = null;
+  private cleaningUp = false;
   private listeners = new Set<(state: ActiveCallState | null) => void>();
+
+  constructor(deps: CallManagerDeps = {}) {
+    this.lkLoader = deps.lkLoader ?? (() => import("livekit-client"));
+    this.createWorkerFn =
+      deps.createWorker ??
+      (async () => {
+        if (typeof Worker === "undefined") return null;
+        const mod = await import("livekit-client/e2ee-worker?worker");
+        const WorkerCtor = mod.default;
+        return new WorkerCtor();
+      });
+    this.invokeFn = deps.invokeFn ?? invoke;
+  }
 
   private async applyOutputDevice(labelOrId?: string): Promise<void> {
     if (!labelOrId) return;
@@ -69,7 +92,7 @@ export class CallManager {
         await this.room.switchActiveDevice("audiooutput", match.deviceId).catch(() => {});
       }
     }
-    await invoke("media_apply_output_device", { labelOrId }).catch(() => {});
+    await this.invokeFn("media_apply_output_device", { labelOrId }).catch(() => {});
   }
 
   private scheduleOutputRoute(labelOrId?: string): void {
@@ -135,7 +158,7 @@ export class CallManager {
     await this.leaveCall(acc);
 
     // Lazy-load livekit-client only when placing/accepting a call to minimize startup bundle & RSS.
-    const lk = await import("livekit-client");
+    const lk = await this.lkLoader();
 
     // Fail-closed: refuse unencrypted calls when SFrame E2EE is unavailable.
     if (!lk.isE2EESupported()) {
@@ -148,27 +171,28 @@ export class CallManager {
       federatedJoin: federatedJoin ?? undefined,
     });
     const mek = joined.mek;
-    if (!mek || mek.byteLength !== 32) {
-      throw new Error("Missing 32-byte SFrame MEK; refusing unencrypted media call.");
-    }
-    let relayRtcConfig: RTCConfiguration | undefined;
-    if (joined.relay_only) {
-      const turnOnly = filterTurnOnlyIceServers(joined.relay_ice_servers);
-      if (turnOnly.length === 0) {
-        throw new Error(
-          "Relayed federated call requires a TURN/TURNS relay server to protect your IP. Refusing direct connection.",
-        );
-      }
-      relayRtcConfig = {
-        iceTransportPolicy: "relay",
-        iceServers: turnOnly,
-      };
-    }
-
+    const mekCopy = new Uint8Array(mek instanceof Uint8Array ? mek.byteLength : 0);
     try {
+      if (!mek || mek.byteLength !== 32) {
+        throw new Error("Missing 32-byte SFrame MEK; refusing unencrypted media call.");
+      }
+      let relayRtcConfig: RTCConfiguration | undefined;
+      if (joined.relay_only) {
+        const turnOnly = filterTurnOnlyIceServers(joined.relay_ice_servers);
+        if (turnOnly.length === 0) {
+          throw new Error(
+            "Relayed federated call requires a TURN/TURNS relay server to protect your IP. Refusing direct connection.",
+          );
+        }
+        relayRtcConfig = {
+          iceTransportPolicy: "relay",
+          iceServers: turnOnly,
+        };
+      }
+
       let connectUrl = joined.livekit_url;
       if (acc.payload.ca_pem && (!joined.is_federated || joined.relay_only)) {
-        const proxied = await invoke<{ proxy_id: string; local_ws_url: string }>("proxy_start_wss", {
+        const proxied = await this.invokeFn<{ proxy_id: string; local_ws_url: string }>("proxy_start_wss", {
           targetWssUrl: joined.livekit_url,
           serverUrl: acc.payload.server_url,
         });
@@ -176,53 +200,97 @@ export class CallManager {
         connectUrl = proxied.local_ws_url;
       }
 
+      let worker: Worker | null = null;
+      try {
+        worker = await this.createWorkerFn();
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new Error(`Failed to start SFrame encryption worker (${detail}). Refusing unencrypted media call.`);
+      }
+      if (!worker) {
+        throw new Error("SFrame encryption worker is unavailable in this runtime. Refusing unencrypted media call.");
+      }
+      this.worker = worker;
+      if (typeof worker.addEventListener === "function") {
+        worker.addEventListener("error", () => {
+          if (this.cleaningUp || this.worker !== worker) return;
+          void this.leaveCall(acc);
+        });
+      }
+
       const keyProvider = new lk.ExternalE2EEKeyProvider();
-      const mekCopy = new Uint8Array(mek.byteLength);
       mekCopy.set(mek);
       await keyProvider.setKey(mekCopy.buffer);
       mekCopy.fill(0);
-
-      const worker = new Worker(
-        new URL("livekit-client/e2ee-worker", import.meta.url),
-        { type: "module" },
-      );
-      this.worker = worker;
+      mek.fill(0);
 
       const room = new lk.Room({
         e2ee: { keyProvider, worker },
-        adaptiveStream: isVideo,
+        adaptiveStream: false,
+        dynacast: false,
+        singlePeerConnection: false,
+        publishDefaults: {
+          simulcast: false,
+          backupCodec: false,
+          dtx: false,
+          red: false,
+        },
         ...(relayRtcConfig ? { rtcConfig: relayRtcConfig } : {}),
       });
       this.room = room;
 
       room.on(lk.RoomEvent.ParticipantConnected, () => this.syncParticipants());
       room.on(lk.RoomEvent.ParticipantDisconnected, () => this.syncParticipants());
-      room.on(lk.RoomEvent.TrackSubscribed, (track) => {
+      room.on(lk.RoomEvent.TrackSubscribed, (track: { kind?: string }) => {
         this.syncParticipants();
-        if (track.kind === "audio" && this.preferredOutput && this.preferredOutput !== "Default") {
+        if (track?.kind === "audio" && this.preferredOutput && this.preferredOutput !== "Default") {
           this.scheduleOutputRoute(this.preferredOutput);
         }
       });
       room.on(lk.RoomEvent.TrackUnsubscribed, () => this.syncParticipants());
+      if (lk.RoomEvent.TrackPublished) {
+        room.on(lk.RoomEvent.TrackPublished, () => this.syncParticipants());
+      }
+      if (lk.RoomEvent.TrackUnpublished) {
+        room.on(lk.RoomEvent.TrackUnpublished, () => this.syncParticipants());
+      }
+      if (lk.RoomEvent.TrackMuted) {
+        room.on(lk.RoomEvent.TrackMuted, () => this.syncParticipants());
+      }
+      if (lk.RoomEvent.TrackUnmuted) {
+        room.on(lk.RoomEvent.TrackUnmuted, () => this.syncParticipants());
+      }
       room.on(lk.RoomEvent.LocalTrackPublished, () => this.syncParticipants());
+      if (lk.RoomEvent.LocalTrackUnpublished) {
+        room.on(lk.RoomEvent.LocalTrackUnpublished, () => this.syncParticipants());
+      }
+      // Ignore Disconnected emitted synchronously by CoreRoom.connect() on failure
+      // so the catch block owns resource teardown without racing cleanupResources.
+      let connectCompleted = false;
       room.on(lk.RoomEvent.Disconnected, () => {
+        if (!connectCompleted || this.cleaningUp || this.room !== room) return;
         void this.cleanupResources();
         this.active = null;
         this.emit();
       });
 
+      // Enable SFrame E2EE BEFORE connecting so initial transceivers are armed with frame cryptors.
+      await room.setE2EEEnabled(true);
       if (relayRtcConfig) {
         await room.connect(connectUrl, joined.token, { rtcConfig: relayRtcConfig });
       } else {
         await room.connect(connectUrl, joined.token);
       }
-      await room.setE2EEEnabled(true);
+      connectCompleted = true;
+
       this.preferredOutput = preferredDevices?.output || "Default";
-      if (preferredDevices && navigator.mediaDevices?.enumerateDevices) {
+      if (preferredDevices && typeof navigator !== "undefined" && navigator.mediaDevices?.enumerateDevices) {
         const devices = await navigator.mediaDevices.enumerateDevices().catch(() => []);
         const applyByLabel = async (kind: MediaDeviceKind, label?: string) => {
           if (!label || label === "Default") return;
-          const match = devices.find((d) => d.kind === kind && d.label === label);
+          const match = devices.find(
+            (d) => d.kind === kind && (d.label === label || d.deviceId === label),
+          );
           if (match?.deviceId) {
             await room.switchActiveDevice(kind, match.deviceId).catch(() => {});
           }
@@ -233,9 +301,20 @@ export class CallManager {
       if (this.preferredOutput && this.preferredOutput !== "Default") {
         this.scheduleOutputRoute(this.preferredOutput);
       }
-      await room.localParticipant.setMicrophoneEnabled(true);
+
+      let micMuted = false;
+      try {
+        await room.localParticipant.setMicrophoneEnabled(true);
+      } catch {
+        micMuted = true;
+      }
+      let camEnabled = isVideo;
       if (isVideo) {
-        await room.localParticipant.setCameraEnabled(true);
+        try {
+          await room.localParticipant.setCameraEnabled(true);
+        } catch {
+          camEnabled = false;
+        }
       }
 
       this.active = {
@@ -245,8 +324,8 @@ export class CallManager {
         title,
         isVideo,
         e2eeActive: true,
-        micMuted: false,
-        camEnabled: isVideo,
+        micMuted,
+        camEnabled,
         participants: [],
       };
       this.syncParticipants();
@@ -255,6 +334,11 @@ export class CallManager {
       this.active = null;
       this.emit();
       throw err;
+    } finally {
+      mekCopy.fill(0);
+      if (mek instanceof Uint8Array) {
+        mek.fill(0);
+      }
     }
   }
 
@@ -265,7 +349,7 @@ export class CallManager {
       if (this.room) {
         await this.room.switchActiveDevice("audiooutput", deviceId).catch(() => {});
       }
-      await invoke("media_apply_output_device", { labelOrId: label || deviceId }).catch(() => {});
+      await this.invokeFn("media_apply_output_device", { labelOrId: label || deviceId }).catch(() => {});
       return;
     }
     if (!this.room) return;
@@ -299,30 +383,38 @@ export class CallManager {
   }
 
   private async cleanupResources(): Promise<void> {
-    if (this.outputRouteTimer !== null) {
-      window.clearTimeout(this.outputRouteTimer);
-      this.outputRouteTimer = null;
-    }
-    if (this.room) {
-      try {
-        await this.room.disconnect();
-      } catch {
-        // ignore
+    if (this.cleaningUp) return;
+    this.cleaningUp = true;
+    try {
+      if (this.outputRouteTimer !== null) {
+        window.clearTimeout(this.outputRouteTimer);
+        this.outputRouteTimer = null;
       }
-      this.room = null;
-    }
-    if (this.worker) {
-      try {
-        this.worker.terminate();
-      } catch {
-        // ignore
+      if (this.room) {
+        const r = this.room;
+        this.room = null;
+        try {
+          await r.disconnect();
+        } catch {
+          // ignore
+        }
       }
-      this.worker = null;
-    }
-    if (this.proxyId) {
-      const pid = this.proxyId;
-      this.proxyId = null;
-      await invoke("proxy_stop_wss", { proxyId: pid }).catch(() => {});
+      if (this.worker) {
+        const w = this.worker;
+        this.worker = null;
+        try {
+          w.terminate();
+        } catch {
+          // ignore
+        }
+      }
+      if (this.proxyId) {
+        const pid = this.proxyId;
+        this.proxyId = null;
+        await this.invokeFn("proxy_stop_wss", { proxyId: pid }).catch(() => {});
+      }
+    } finally {
+      this.cleaningUp = false;
     }
   }
 }

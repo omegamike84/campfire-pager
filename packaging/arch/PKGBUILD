@@ -8,7 +8,7 @@ url="https://github.com/omegamike84/campfire-pager"
 license=('Apache-2.0')
 depends=('webkit2gtk-4.1' 'libayatana-appindicator' 'librsvg' 'libsecret' 'openssl' 'gtk3')
 makedepends=('cargo' 'nodejs' 'npm' 'pkgconf')
-# Disable makepkg's GCC -flto=auto injection: cc-compiled C archives (ring,
+# Disable makepkg's GCC -flto=auto injection: cc-compiled C archives (aws-lc-sys,
 # libsqlite3-sys) with GCC GIMPLE IR cannot be linked by Rust's lld linker.
 # Cargo's own [profile.release] lto = "thin" handles LLVM LTO for Rust code.
 options=('!lto')
@@ -20,6 +20,10 @@ build() {
   npm ci
   npm run build
   cd src-tauri
+  # Unset makepkg's C/C++ flags so aws-lc-sys / cc-rs keep their per-file
+  # optimization flags (notably -O0 for jitterentropy-base.c, which fails to
+  # compile when makepkg appends -O2/-O3 and -Wp,-D_FORTIFY_SOURCE=3).
+  unset CFLAGS CXXFLAGS CPPFLAGS
   cargo build --release --locked --features tauri/custom-protocol
 }
 

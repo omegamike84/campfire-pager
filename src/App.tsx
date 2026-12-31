@@ -33,6 +33,7 @@ import { AttachmentCache } from "./services/fileTransfer";
 import { maybeNotify } from "./services/notifications";
 import { P2pTransferManager, type TransferProgress } from "./services/p2pTransfer";
 import { playCue } from "./services/sounds";
+import { parseChannelCommandsPayload, type SlashCommandItem } from "./utils/slashCommands";
 import {
   DEFAULT_PREFERENCES,
   type AttachmentMeta,
@@ -122,6 +123,7 @@ export function App() {
   const [attachmentPreviews, setAttachmentPreviews] = useState<Map<string, string>>(new Map());
   const [dismissedHistKeys, setDismissedHistKeys] = useState<Set<string>>(new Set());
   const [emojisByAccount, setEmojisByAccount] = useState<Map<string, Map<string, string>>>(new Map());
+  const [channelCommands, setChannelCommands] = useState<SlashCommandItem[]>([]);
   const [toast, setToast] = useState<string | null>(null);
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; items: ContextMenuItem[] } | null>(null);
 
@@ -759,22 +761,60 @@ export function App() {
             : [...prev, { id, accountKey: ev.accountKey, userId: ev.userId, peerName: ev.peerName, detail: ev.detail }],
         );
       } else if (ev.type === "dm_call") {
+        const norm = (v: unknown) => String(v ?? "").trim().toLowerCase();
         const et = String(ev.payload.event_type ?? "");
+        const callId = String(ev.payload.call_id ?? "");
+        const callIdNorm = norm(callId);
         const acc = manager.getAccount(ev.accountKey);
-        if (et === "dm_call_ringing" && ev.payload.caller_id !== acc?.payload.user_id) {
-          const callerName = String(ev.payload.caller_display_name ?? ev.payload.caller_username ?? "Caller");
+        const selfIdNorm = acc ? norm(acc.payload.user_id) : "";
+        const initiatorId = String(ev.payload.initiator_id ?? ev.payload.caller_id ?? "");
+        const dmId = String(ev.payload.dm_id ?? "");
+        const activeCallNorm = norm(callManager.getActive()?.callId);
+        const activeMatches = Boolean(callIdNorm && activeCallNorm && activeCallNorm === callIdNorm);
+
+        if (
+          (et === "dm_call_ring" || et === "dm_call_ringing") &&
+          acc &&
+          callId &&
+          dmId &&
+          norm(initiatorId) !== selfIdNorm
+        ) {
+          const friend = acc.friends.find((f) => norm(f.peer_user_id) === norm(initiatorId));
+          const callerName = String(
+            friend?.display_name ??
+              ev.payload.initiator_handle ??
+              ev.payload.caller_display_name ??
+              ev.payload.caller_username ??
+              "Caller",
+          );
           const isVideo = ev.payload.call_type === "video";
           setIncomingCall({
             accountKey: ev.accountKey,
-            dmId: String(ev.payload.dm_id),
-            callId: String(ev.payload.call_id),
+            dmId,
+            callId,
             callerName,
             isVideo,
           });
           playCue(prefsRef.current, "ring");
           void maybeNotify(prefsRef.current, "call", "Incoming Call", `${callerName} (${isVideo ? "Video" : "Audio"})`);
-        } else if (et === "dm_call_ended" || et === "dm_call_declined") {
-          setIncomingCall((cur) => (cur && cur.callId === String(ev.payload.call_id) ? null : cur));
+        } else if (et === "dm_call_accept") {
+          setIncomingCall((cur) => (cur && norm(cur.callId) === callIdNorm ? null : cur));
+        } else if (et === "dm_call_end" || et === "dm_call_ended" || et === "dm_call_timeout") {
+          setIncomingCall((cur) => (cur && norm(cur.callId) === callIdNorm ? null : cur));
+          if (activeMatches) {
+            void callManager.leaveCall();
+          }
+        } else if (et === "dm_call_decline" || et === "dm_call_declined") {
+          const isGroup = Boolean(ev.payload.is_group);
+          const ended = Boolean(ev.payload.ended);
+          const actorNorm = norm(ev.payload.actor_id);
+          const shouldClearRing = !isGroup || ended || (selfIdNorm !== "" && actorNorm === selfIdNorm);
+          if (shouldClearRing) {
+            setIncomingCall((cur) => (cur && norm(cur.callId) === callIdNorm ? null : cur));
+          }
+          if (activeMatches && (!isGroup || ended)) {
+            void callManager.leaveCall();
+          }
         }
       } else if (ev.type === "p2p_signal") {
         const acc = manager.getAccount(ev.accountKey);
@@ -1035,13 +1075,21 @@ export function App() {
   const startCall = async (accountKey: string, dmId: string, video: boolean, title: string) => {
     const acc = manager.getAccount(accountKey);
     if (!acc) return;
+    const dm = acc.dms.find((d) => d.dm_id === dmId || d.channel_id === dmId);
+    const cekChannelId = dm?.channel_id ?? dmId;
     try {
+      await manager.ensureChannelCek(accountKey, cekChannelId, { isDm: true });
       const state = await acc.client.ringDmCall(dmId, video ? "video" : "audio");
-      await callManager.joinCall(acc, dmId, state.call_id, title, video, {
-        input: prefsRef.current.input_device,
-        output: prefsRef.current.output_device,
-        video: prefsRef.current.video_device,
-      });
+      try {
+        await callManager.joinCall(acc, dmId, state.call_id, title, video, {
+          input: prefsRef.current.input_device,
+          output: prefsRef.current.output_device,
+          video: prefsRef.current.video_device,
+        });
+      } catch (joinErr) {
+        await acc.client.endDmCall(dmId, state.call_id).catch(() => {});
+        throw joinErr;
+      }
     } catch (err) {
       flashToast(`Call failed: ${String(err)}`);
     }
@@ -1156,6 +1204,25 @@ export function App() {
 
   const activeConv = openConvs.find((c) => `${c.accountKey}::${c.channelId}` === activeConvKey) ?? null;
   const activeAcc = activeConv ? manager.getAccount(activeConv.accountKey) : undefined;
+
+  useEffect(() => {
+    if (!activeConv || !activeAcc || activeConv.kind !== "channel") {
+      setChannelCommands([]);
+      return;
+    }
+    let alive = true;
+    void activeAcc.client
+      .listChannelCommands(activeConv.channelId)
+      .then((raw) => {
+        if (alive) setChannelCommands(parseChannelCommandsPayload(raw));
+      })
+      .catch(() => {
+        if (alive) setChannelCommands([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [activeConv?.accountKey, activeConv?.channelId, activeConv?.kind]);
   const activeMeta = activeConv?.metaContactId
     ? metaContacts.find((m) => m.id === activeConv.metaContactId)
     : undefined;
@@ -1510,6 +1577,12 @@ export function App() {
                 channelId: activeConv.channelId,
               })
             }
+            onChangeStatus={(status) => {
+              updatePrefs({ global_presence: status });
+              void manager.setGlobalPresence(status, prefsRef.current.sync_global_presence);
+            }}
+            onNotify={flashToast}
+            slashCommands={channelCommands}
             onSwitchMetaRoute={async (ak, peerUserId) => {
               const targetAcc = manager.getAccount(ak);
               if (!targetAcc) return;
@@ -1578,6 +1651,12 @@ export function App() {
           onToggleAccount={(ak, en) => void manager.setAccountEnabled(ak, en)}
           onAccountPresenceOverride={(ak, st) => void manager.setAccountPresenceOverride(ak, st)}
           onLockNow={() => {
+            const curCall = callManager.getActive();
+            void callManager.leaveCall(curCall ? manager.getAccount(curCall.accountKey) : undefined);
+            setIncomingCall(null);
+            setOpenConvs([]);
+            setActiveConvKey(null);
+            setMessagesByConv(new Map());
             void storeLock().then((st) => {
               manager.dispose();
               setKeystore(st);
@@ -1670,6 +1749,9 @@ export function App() {
                   if (!acc) return;
                   void (async () => {
                     try {
+                      const dm = acc.dms.find((d) => d.dm_id === cur.dmId || d.channel_id === cur.dmId);
+                      const cekChannelId = dm?.channel_id ?? cur.dmId;
+                      await manager.ensureChannelCek(cur.accountKey, cekChannelId, { isDm: true });
                       const accepted = await acc.client.acceptDmCall(cur.dmId, cur.callId);
                       await callManager.joinCall(
                         acc,
