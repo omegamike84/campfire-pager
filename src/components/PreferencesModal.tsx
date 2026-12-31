@@ -46,6 +46,7 @@ export function PreferencesModal(props: Props) {
   } | null>(null);
   const micCleanupRef = useRef<(() => void) | null>(null);
   const [reachabilityMode, setReachabilityMode] = useState<ReachabilityTier>("friends_only");
+  const [quarantineUnpeered, setQuarantineUnpeered] = useState(true);
   const [selectedAccKey, setSelectedAccKey] = useState<string>("");
   const [contactCards, setContactCards] = useState<ContactCard[]>([]);
   const [contactCardUri, setContactCardUri] = useState("");
@@ -58,12 +59,32 @@ export function PreferencesModal(props: Props) {
   useEffect(() => {
     if (tab !== "security" || !activeSecAccount) return;
     let alive = true;
-    void activeSecAccount.client
-      .listContactCards()
-      .then((list) => {
-        if (alive) setContactCards(Array.isArray(list) ? list : []);
-      })
-      .catch(() => {});
+    void Promise.allSettled([
+      activeSecAccount.client.listContactCards(),
+      activeSecAccount.client.getMe(),
+    ]).then(([cardsRes, meRes]) => {
+      if (!alive) return;
+      if (cardsRes.status === "fulfilled") {
+        setContactCards(Array.isArray(cardsRes.value) ? cardsRes.value : []);
+      }
+      if (meRes.status === "fulfilled" && meRes.value) {
+        const tier = (meRes.value as { inbound_reachability?: string }).inbound_reachability;
+        if (
+          tier === "friends_only" ||
+          tier === "peered_servers" ||
+          tier === "constellation_servers" ||
+          tier === "message_requests" ||
+          tier === "contact_card_only"
+        ) {
+          setReachabilityMode(tier);
+        }
+        const qVal = (meRes.value as { quarantine_unpeered_requests?: boolean })
+          .quarantine_unpeered_requests;
+        if (typeof qVal === "boolean") {
+          setQuarantineUnpeered(qVal);
+        }
+      }
+    });
     return () => {
       alive = false;
     };
@@ -712,7 +733,7 @@ export function PreferencesModal(props: Props) {
                           const tier = (e.target as HTMLSelectElement).value as ReachabilityTier;
                           setReachabilityMode(tier);
                           void activeSecAccount.client
-                            .setReachability(tier)
+                            .setReachability(tier, { quarantineUnpeeredRequests: quarantineUnpeered })
                             .then(() => setContactMsg(`Reachability updated to ${tier}.`))
                             .catch((err: unknown) => setSecErr(String(err)));
                         }}
@@ -723,6 +744,24 @@ export function PreferencesModal(props: Props) {
                         <option value="message_requests">Message Requests</option>
                         <option value="contact_card_only">Contact Card Only</option>
                       </select>
+                      <span class="hint">
+                        Automatically syncs who can look up your keys, avatar, and WebFinger profile. Existing friends retain persistent leases.
+                      </span>
+                    </label>
+                    <label class="checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={quarantineUnpeered}
+                        onChange={(e) => {
+                          const checked = (e.target as HTMLInputElement).checked;
+                          setQuarantineUnpeered(checked);
+                          void activeSecAccount.client
+                            .setReachability(reachabilityMode, { quarantineUnpeeredRequests: checked })
+                            .then(() => setContactMsg("Request quarantine preference updated."))
+                            .catch((err: unknown) => setSecErr(String(err)));
+                        }}
+                      />
+                      <span>Quarantine cold requests from unpeered servers</span>
                     </label>
                     <div class="row-start">
                       <button

@@ -1341,12 +1341,20 @@ export class AccountManager {
       return;
     }
 
-    if (type === "friend_request" || type === "friend_updated" || type === "friendship_updated") {
-      if (type === "friend_request") {
+    if (
+      type === "friend_request" ||
+      type === "friend_request_received" ||
+      type === "friend_updated" ||
+      type === "friendship_updated"
+    ) {
+      if (
+        (type === "friend_request" || type === "friend_request_received") &&
+        !Boolean(payload.is_quarantined)
+      ) {
         this.emit({
           type: "friend_request",
           accountKey,
-          fromHandle: String(payload.from_handle ?? payload.username ?? "Someone"),
+          fromHandle: String(payload.from_handle ?? payload.peer_handle ?? payload.username ?? "Someone"),
         });
       }
       void this.refreshDirectoryState(accountKey);

@@ -1,4 +1,8 @@
-# Campfire Pager (`campfire-pager`)
+# Campfire Pager (`campfire-pager`) — ARCHIVED
+
+> **ARCHIVED / SUPERSEDED (Phase 30 — 2026-12-31):** Standalone `campfire-pager` has been retired and consolidated directly into **`campfire-desktop`** as a 1-click toggleable **Pager Mode** (`Ctrl+Shift+P` / `Cmd+Shift+P`, system tray toggle, or `campfire-desktop --pager`).
+>
+> Use **`campfire-desktop`** for all new installations, builds, and updates. It provides the same compact multi-account buddy-list and scoped pop-out chat workflow while sharing a single `desktop.db` Post-Quantum vault, `device_id`, and live call/DM session with full 3-pane Desktop Mode. Automated CI checks for this repository have been disabled.
 
 Open-source (`Apache-2.0`), lightweight AIM/ICQ/Pidgin-inspired multi-account desktop pager for **Campfire**. Built with **Tauri v2**, **Preact**, **Pure-Rust Post-Quantum Cryptography (`campfire-tauri-core`)**, and **`@campfire/sdk/browser`**.
 

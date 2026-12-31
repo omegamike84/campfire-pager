@@ -4,6 +4,7 @@ import { userInitials, type AvatarCache } from "../services/avatarCache";
 import type { AccountRuntimeState } from "../services/accountManager";
 import type { ConversationRef, DisplayPresence, MetaContact, PagerPreferences } from "../types";
 import type { ContextMenuItem } from "./ContextMenu";
+import { formatIntroTrustTier, isIncomingPendingStatus } from "./sidebarHelpers";
 import {
   IconCheck,
   IconChevronDown,
@@ -129,7 +130,7 @@ interface Props {
   onAddFriend: (accountKey: string, handle: string) => Promise<void>;
   onAcceptFriend: (accountKey: string, peerUserId: string) => Promise<void>;
   onRemoveFriend: (accountKey: string, peerUserId: string) => Promise<void>;
-  onBlockUser: (accountKey: string, peerUserId: string) => Promise<void>;
+  onBlockUser: (accountKey: string, peerUserId: string, opts?: { reportSpam?: boolean }) => Promise<void>;
   onToggleMute: (accountKey: string, channelId: string, muted: boolean) => Promise<void>;
   onMarkRead: (accountKey: string, channelId: string) => Promise<void>;
   onDmCreated: (accountKey: string, channelId: string) => Promise<void>;
@@ -213,20 +214,27 @@ export function Sidebar(props: Props) {
     [props.accounts, serverFilter],
   );
 
-  const { pendingIncoming, pendingOutgoing, onlineFriends, offlineFriends } = useMemo(() => {
+  const { pendingIncoming, filteredIncoming, pendingOutgoing, onlineFriends, offlineFriends } = useMemo(() => {
     const rawFriends: ConsolidatedFriend[] = [];
-    const incoming: Array<{ accountKey: string; peerUserId: string; handle: string; serverName: string }> = [];
+    const incoming: Array<{ accountKey: string; peerUserId: string; handle: string; serverName: string; tier?: string }> = [];
+    const filtered: Array<{ accountKey: string; peerUserId: string; handle: string; serverName: string; tier?: string }> = [];
     const outgoing: Array<{ accountKey: string; peerUserId: string; handle: string; serverName: string }> = [];
 
     for (const acc of visibleAccounts) {
       for (const f of acc.friends) {
-        if (f.status === "pending_incoming" && f.peer_user_id) {
-          incoming.push({
+        if (isIncomingPendingStatus(f.status) && f.peer_user_id) {
+          const item = {
             accountKey: acc.accountKey,
             peerUserId: f.peer_user_id,
             handle: f.peer_handle,
             serverName: acc.payload.server_name,
-          });
+            tier: f.intro_trust_tier,
+          };
+          if (f.is_quarantined) {
+            filtered.push(item);
+          } else {
+            incoming.push(item);
+          }
           continue;
         }
         if (f.status === "pending_outgoing" && f.peer_user_id) {
@@ -292,6 +300,7 @@ export function Sidebar(props: Props) {
 
     return {
       pendingIncoming: incoming,
+      filteredIncoming: filtered,
       pendingOutgoing: outgoing,
       onlineFriends: consolidated.filter((f) => f.presence !== "offline"),
       offlineFriends: consolidated.filter((f) => f.presence === "offline"),
@@ -610,6 +619,48 @@ export function Sidebar(props: Props) {
                   </div>
                 ))}
               </>
+            )}
+
+            {filteredIncoming.length > 0 && (
+              <details class="filtered-requests-group">
+                <summary class="section-header section-header-spaced">
+                  <span>Filtered Requests ({filteredIncoming.length})</span>
+                </summary>
+                <div class="small muted sidebar-empty-note">
+                  Muted cold requests from unpeered servers (no remote avatar fetches until accepted).
+                </div>
+                {filteredIncoming.map((p) => (
+                  <div class="buddy-row" key={`flt-${p.accountKey}-${p.peerUserId}`}>
+                    <div class="avatar-initials">{userInitials(p.handle)}</div>
+                    <div class="buddy-meta">
+                      <span class="buddy-name">{p.handle}</span>
+                      <span class="buddy-sub">{formatIntroTrustTier(p.tier)} · {p.serverName}</span>
+                    </div>
+                    <button
+                      class="btn btn-primary"
+                      aria-label={`Accept ${p.handle}`}
+                      onClick={() => void props.onAcceptFriend(p.accountKey, p.peerUserId)}
+                    >
+                      <IconCheck size={14} />
+                    </button>
+                    <button
+                      class="btn"
+                      aria-label={`Decline ${p.handle}`}
+                      onClick={() => void props.onRemoveFriend(p.accountKey, p.peerUserId)}
+                    >
+                      <IconClose size={14} />
+                    </button>
+                    <button
+                      class="btn"
+                      title="Block & Flag Spam"
+                      aria-label={`Block and flag ${p.handle} as spam`}
+                      onClick={() => void props.onBlockUser(p.accountKey, p.peerUserId, { reportSpam: true })}
+                    >
+                      Spam
+                    </button>
+                  </div>
+                ))}
+              </details>
             )}
 
             <div class="section-header section-header-spaced">

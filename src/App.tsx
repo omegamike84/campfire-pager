@@ -1118,11 +1118,20 @@ export function App() {
       await manager.ensureChannelCek(accountKey, cekChannelId, { isDm: true });
       const state = await acc.client.ringDmCall(dmId, video ? "video" : "audio");
       try {
-        await callManager.joinCall(acc, dmId, state.call_id, title, video, {
-          input: prefsRef.current.input_device,
-          output: prefsRef.current.output_device,
-          video: prefsRef.current.video_device,
-        });
+        await callManager.joinCall(
+          acc,
+          dmId,
+          state.call_id,
+          title,
+          video,
+          {
+            input: prefsRef.current.input_device,
+            output: prefsRef.current.output_device,
+            video: prefsRef.current.video_device,
+          },
+          null,
+          { preferNativeAudio: Boolean(prefsRef.current.prefer_native_audio) },
+        );
       } catch (joinErr) {
         await acc.client.endDmCall(dmId, state.call_id).catch(() => {});
         throw joinErr;
@@ -1453,19 +1462,24 @@ export function App() {
             },
           });
         }}
-        onBlockUser={async (accountKey, peerUserId) => {
+        onBlockUser={async (accountKey, peerUserId, opts) => {
           const acc = manager.getAccount(accountKey);
           if (!acc) return;
           const friend = acc.friends.find((f) => f.peer_user_id === peerUserId);
           const name = friend?.display_name || friend?.peer_handle || "this user";
+          const reportSpam = Boolean(opts?.reportSpam);
           setConfirmDialog({
-            title: "Block User",
-            message: `Block ${name} on ${acc.payload.server_name}? They will no longer be able to contact you on this server.`,
-            confirmLabel: "Block",
+            title: reportSpam ? "Block & Flag Spam" : "Block User",
+            message: reportSpam
+              ? `Block ${name} and flag their domain as spam on ${acc.payload.server_name}?`
+              : `Block ${name} on ${acc.payload.server_name}? They will no longer be able to contact you on this server.`,
+            confirmLabel: reportSpam ? "Block & Flag" : "Block",
             danger: true,
             onConfirm: () => {
               setConfirmDialog(null);
-              void acc.client.blockUser(peerUserId).then(() => manager.refreshDirectoryState(accountKey));
+              void acc.client
+                .blockUser(peerUserId, { reportSpam })
+                .then(() => manager.refreshDirectoryState(accountKey));
             },
           });
         }}
@@ -1802,6 +1816,7 @@ export function App() {
                           video: prefsRef.current.video_device,
                         },
                         accepted.federated_join ?? null,
+                        { preferNativeAudio: Boolean(prefsRef.current.prefer_native_audio) },
                       );
                     } catch (err) {
                       flashToast(`Failed joining call: ${String(err)}`);

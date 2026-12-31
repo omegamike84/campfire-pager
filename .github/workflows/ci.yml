@@ -3,11 +3,10 @@ name: CI
 permissions:
   contents: read
 
+# ARCHIVED (Phase 30 — 2026-12-31): Standalone campfire-pager is retired and superseded
+# by toggleable Pager Mode in campfire-desktop. Automatic CI triggers are disabled.
 on:
-  push:
-    branches: [dev, main]
-  pull_request:
-    branches: [dev, main]
+  workflow_dispatch:
 
 jobs:
   test-and-build:

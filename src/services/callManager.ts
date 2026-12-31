@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import type { FederatedCallJoinInfo } from "@campfire/sdk/browser";
 import type { LocalParticipant, RemoteParticipant, Room } from "livekit-client";
 import type { AccountRuntimeState } from "./accountManager";
@@ -51,11 +51,39 @@ export interface PreferredMediaDevices {
   video?: string;
 }
 
+export interface NativeAudioParticipantDto {
+  identity: string;
+  name: string;
+  is_local: boolean;
+  muted: boolean;
+  speaking: boolean;
+  has_video: boolean;
+  has_screen_share: boolean;
+}
+
+export type NativeAudioEventDto =
+  | { type: "participant_snapshot"; participants: NativeAudioParticipantDto[] }
+  | { type: "active_speakers"; identities: string[] }
+  | { type: "e2ee_state"; participant_identity: string; state: string }
+  | { type: "mic_state"; enabled: boolean; speaking: boolean }
+  | { type: "disconnected"; reason: string }
+  | { type: "warning"; message: string }
+  | { type: "error"; message: string };
+
 export interface CallManagerDeps {
   lkLoader?: () => Promise<any>;
   createWorker?: () => Worker | null | Promise<Worker | null>;
   invokeFn?: typeof invoke;
   getPlatform?: () => Promise<string>;
+  createChannel?: <T>() => { onmessage: (msg: T) => void };
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return btoa(bin);
 }
 
 export interface NativeAudioEngineStatusDto {
@@ -111,16 +139,28 @@ export class CallManager {
   private readonly createWorkerFn: () => Worker | null | Promise<Worker | null>;
   private readonly invokeFn: typeof invoke;
   private readonly getPlatformFn: () => Promise<string>;
+  private readonly createChannelFn: <T>() => { onmessage: (msg: T) => void };
   private room: Room | null = null;
   private worker: Worker | null = null;
   private proxyId: string | null = null;
   private active: ActiveCallState | null = null;
   private preferredOutput = "Default";
   private cleaningUp = false;
+  private nativeAudioActive = false;
+  private nativeHandoff: {
+    acc: AccountRuntimeState;
+    dmId: string;
+    callId: string;
+    title: string;
+    preferredDevices?: PreferredMediaDevices;
+    federatedJoin?: FederatedCallJoinInfo | null;
+  } | null = null;
   private listeners = new Set<(state: ActiveCallState | null) => void>();
 
   constructor(deps: CallManagerDeps = {}) {
     this.lkLoader = deps.lkLoader ?? (() => import("livekit-client"));
+    this.createChannelFn =
+      deps.createChannel ?? (<T>() => new Channel<T>() as unknown as { onmessage: (msg: T) => void });
     this.createWorkerFn =
       deps.createWorker ??
       (async () => {
@@ -236,8 +276,145 @@ export class CallManager {
     isVideo: boolean,
     preferredDevices?: PreferredMediaDevices,
     federatedJoin?: FederatedCallJoinInfo | null,
+    options?: { preferNativeAudio?: boolean },
   ): Promise<void> {
     await this.leaveCall(acc);
+
+    // Try native Rust LiveKit + SFrame audio engine for audio-only calls when opted in.
+    let nativeStatus: NativeAudioEngineStatusDto | null = null;
+    if (options?.preferNativeAudio && !isVideo) {
+      nativeStatus = await this.invokeFn<NativeAudioEngineStatusDto>("media_native_audio_status").catch(
+        () => null,
+      );
+    }
+    const useNative =
+      selectAudioTransportBackend(
+        { preferNativeAudio: options?.preferNativeAudio, hasVideo: isVideo },
+        nativeStatus,
+      ) === "native-audio";
+
+    if (useNative) {
+      const joined = await acc.client.joinDmCall(dmId, {
+        federatedJoin: federatedJoin ?? undefined,
+      });
+      const mek = joined.mek;
+      const mekCopy = new Uint8Array(mek instanceof Uint8Array ? mek.byteLength : 0);
+      try {
+        if (!mek || mek.byteLength !== 32) {
+          throw new Error("Missing 32-byte SFrame MEK; refusing unencrypted media call.");
+        }
+        let relayServers: Array<{ urls: string[]; username?: string; credential?: string }> | undefined;
+        if (joined.relay_only) {
+          const turnOnly = filterTurnOnlyIceServers(joined.relay_ice_servers);
+          if (turnOnly.length === 0) {
+            throw new Error(
+              "Relayed federated call requires a TURN/TURNS relay server to protect your IP. Refusing direct connection.",
+            );
+          }
+          relayServers = turnOnly.map((entry) => ({
+            urls: Array.isArray(entry.urls) ? entry.urls : [entry.urls],
+            ...(entry.username ? { username: entry.username } : {}),
+            ...(entry.credential ? { credential: entry.credential } : {}),
+          }));
+        }
+
+        let connectUrl = joined.livekit_url;
+        if (acc.payload.ca_pem && (!joined.is_federated || joined.relay_only)) {
+          const proxied = await this.invokeFn<{ proxy_id: string; local_ws_url: string }>("proxy_start_wss", {
+            targetWssUrl: joined.livekit_url,
+            serverUrl: acc.payload.server_url,
+          });
+          this.proxyId = proxied.proxy_id;
+          connectUrl = proxied.local_ws_url;
+        }
+
+        mekCopy.set(mek);
+        const mekB64 = bytesToBase64(mekCopy);
+        mekCopy.fill(0);
+        mek.fill(0);
+
+        const onEvent = this.createChannelFn<NativeAudioEventDto>();
+        onEvent.onmessage = (ev: NativeAudioEventDto) => {
+          if (!this.nativeAudioActive || !this.active) return;
+          if (ev.type === "participant_snapshot") {
+            this.active.participants = ev.participants.map((p) => ({
+              identity: p.identity,
+              name: p.name || p.identity,
+              isLocal: p.is_local,
+              muted: p.muted,
+              videoTrack: null,
+              audioTrack: null,
+            }));
+            this.emit();
+          } else if (ev.type === "mic_state") {
+            this.active.micMuted = !ev.enabled;
+            this.emit();
+          } else if (ev.type === "disconnected" || ev.type === "error") {
+            void this.cleanupResources();
+            this.active = null;
+            this.emit();
+          }
+        };
+
+        const res = await this.invokeFn<{
+          connected: boolean;
+          e2ee_enabled: boolean;
+          mic_enabled: boolean;
+        }>("media_native_audio_connect", {
+          params: {
+            livekit_url: connectUrl,
+            token: joined.token,
+            mek_b64: mekB64,
+            server_url: acc.payload.server_url,
+            start_mic_enabled: true,
+            input_device: preferredDevices?.input,
+            output_device: preferredDevices?.output,
+            relay_only: Boolean(joined.relay_only),
+            relay_ice_servers: relayServers,
+          },
+          onEvent,
+        });
+
+        if (!res?.connected || !res?.e2ee_enabled) {
+          throw new Error("Native audio engine refused connection without confirmed SFrame E2EE.");
+        }
+
+        this.preferredOutput = preferredDevices?.output || "Default";
+        this.nativeAudioActive = true;
+        this.nativeHandoff = {
+          acc,
+          dmId,
+          callId,
+          title,
+          preferredDevices,
+          federatedJoin,
+        };
+        this.active = {
+          accountKey: acc.accountKey,
+          dmId,
+          callId,
+          title,
+          isVideo: false,
+          e2eeActive: true,
+          micMuted: !res.mic_enabled,
+          camEnabled: false,
+          preferredOutputDeviceId: this.preferredOutput,
+          participants: [],
+        };
+        this.emit();
+        return;
+      } catch (err) {
+        await this.cleanupResources();
+        this.active = null;
+        this.emit();
+        throw err;
+      } finally {
+        mekCopy.fill(0);
+        if (mek instanceof Uint8Array) {
+          mek.fill(0);
+        }
+      }
+    }
 
     // Lazy-load livekit-client only when placing/accepting a call to minimize startup bundle & RSS.
     const lk = await this.lkLoader();
@@ -430,6 +607,25 @@ export class CallManager {
 
   async switchDevice(kind: "audioinput" | "audiooutput" | "videoinput", deviceId: string, label?: string): Promise<void> {
     if (!deviceId) return;
+    if (this.nativeAudioActive && (kind === "audioinput" || kind === "audiooutput")) {
+      const target = label || deviceId;
+      if (kind === "audiooutput") {
+        this.preferredOutput = target;
+        if (this.active) {
+          this.active.preferredOutputDeviceId = deviceId;
+          this.emit();
+        }
+        await this.invokeFn("media_native_audio_set_output_device", {
+          device: target === "Default" ? null : target,
+        }).catch(() => {});
+        await this.invokeFn("media_apply_output_device", { labelOrId: target }).catch(() => {});
+      } else {
+        await this.invokeFn("media_native_audio_set_input_device", {
+          device: target === "Default" ? null : target,
+        }).catch(() => {});
+      }
+      return;
+    }
     if (kind === "audiooutput") {
       this.preferredOutput = label || deviceId;
       if (this.active) {
@@ -447,7 +643,15 @@ export class CallManager {
   }
 
   async toggleMic(): Promise<void> {
-    if (!this.room || !this.active) return;
+    if (!this.active) return;
+    if (this.nativeAudioActive) {
+      const nextMuted = !this.active.micMuted;
+      await this.invokeFn("media_native_audio_set_mic", { enabled: !nextMuted });
+      this.active.micMuted = nextMuted;
+      this.emit();
+      return;
+    }
+    if (!this.room) return;
     const nextMuted = !this.active.micMuted;
     await this.room.localParticipant.setMicrophoneEnabled(!nextMuted);
     this.active.micMuted = nextMuted;
@@ -455,7 +659,25 @@ export class CallManager {
   }
 
   async toggleCamera(): Promise<void> {
-    if (!this.room || !this.active) return;
+    if (!this.active) return;
+    if (this.nativeAudioActive && this.nativeHandoff) {
+      // Hand off smoothly to WebView JS transport when enabling camera mid-call.
+      const h = this.nativeHandoff;
+      await this.cleanupResources();
+      this.active = null;
+      await this.joinCall(
+        h.acc,
+        h.dmId,
+        h.callId,
+        h.title,
+        true,
+        h.preferredDevices,
+        h.federatedJoin,
+        { preferNativeAudio: false },
+      );
+      return;
+    }
+    if (!this.room) return;
     const nextCam = !this.active.camEnabled;
     await this.room.localParticipant.setCameraEnabled(nextCam);
     this.active.camEnabled = nextCam;
@@ -476,6 +698,11 @@ export class CallManager {
     if (this.cleaningUp) return;
     this.cleaningUp = true;
     try {
+      if (this.nativeAudioActive) {
+        this.nativeAudioActive = false;
+        this.nativeHandoff = null;
+        await this.invokeFn("media_native_audio_disconnect").catch(() => {});
+      }
       if (this.room) {
         const r = this.room;
         this.room = null;

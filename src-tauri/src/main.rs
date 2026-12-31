@@ -132,6 +132,7 @@ fn main() {
             }
             if matches!(event, WindowEvent::Destroyed) {
                 window.app_handle().state::<ProxyState>().stop_all();
+                window.app_handle().state::<native_audio::NativeAudioEngineState>().stop_all();
                 window.app_handle().state::<media::NativeMediaState>().stop_all();
                 window.app_handle().state::<audio::AudioOutputRouterState>().stop();
                 window.app_handle().state::<P2pStreamState>().clear_all();
@@ -147,6 +148,10 @@ fn main() {
                     let _ = window.app_handle().emit_to("main", "main-window-visibility", false);
                 } else {
                     window.app_handle().state::<ProxyState>().stop_all();
+                    window
+                        .app_handle()
+                        .state::<native_audio::NativeAudioEngineState>()
+                        .stop_all();
                     window
                         .app_handle()
                         .state::<media::NativeMediaState>()
@@ -298,10 +303,19 @@ fn main() {
             media::media_start_app_audio_capture_channel,
             media::media_stop_app_audio_capture,
             media::media_list_capture_sources,
-            // Native Rust Audio Engine Foundation (SFrame v1, direct PTT gate, DSP/mixer)
+            // Native Rust Audio Engine (LiveKit + SFrame v1, direct PTT gate, DSP/mixer)
             native_audio::media_native_audio_status,
             native_audio::media_native_audio_configure_ptt,
             native_audio::media_native_audio_set_participant_gain,
+            native_audio::media_native_audio_list_devices,
+            native_audio::media_native_audio_connect,
+            native_audio::media_native_audio_disconnect,
+            native_audio::media_native_audio_update_sframe_key,
+            native_audio::media_native_audio_set_mic,
+            native_audio::media_native_audio_set_deafened,
+            native_audio::media_native_audio_set_processing,
+            native_audio::media_native_audio_set_input_device,
+            native_audio::media_native_audio_set_output_device,
             // Cross-Platform Launch at Startup
             autostart::autostart_is_enabled,
             autostart::autostart_set_enabled,
