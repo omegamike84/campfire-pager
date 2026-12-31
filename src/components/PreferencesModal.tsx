@@ -370,6 +370,24 @@ export function PreferencesModal(props: Props) {
                   <input type="checkbox" checked={props.prefs.close_to_tray} onChange={(e) => props.onUpdatePrefs({ close_to_tray: (e.target as HTMLInputElement).checked })} />
                   <span>Closing main window hides to tray (keeps pop-outs & calls alive)</span>
                 </label>
+                <label class="field">
+                  <span>Auto-lock keystore after hidden in tray</span>
+                  <select
+                    aria-label="Auto-lock keystore after minutes hidden in tray"
+                    value={String(props.prefs.auto_lock_tray_minutes ?? 0)}
+                    onChange={(e) =>
+                      props.onUpdatePrefs({
+                        auto_lock_tray_minutes: Number((e.target as HTMLSelectElement).value) || 0,
+                      })
+                    }
+                  >
+                    <option value="0">Off</option>
+                    <option value="5">5 minutes</option>
+                    <option value="15">15 minutes</option>
+                    <option value="30">30 minutes</option>
+                    <option value="60">60 minutes</option>
+                  </select>
+                </label>
                 <label class="checkbox-row">
                   <input type="checkbox" checked={props.prefs.collapse_offline_group} onChange={(e) => props.onUpdatePrefs({ collapse_offline_group: (e.target as HTMLInputElement).checked })} />
                   <span>Collapse Offline category by default</span>

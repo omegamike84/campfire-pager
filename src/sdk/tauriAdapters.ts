@@ -1,5 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import {
   b64Decode,
   b64Encode,
@@ -60,17 +59,89 @@ interface DecodedChunkDto {
   is_final: boolean;
 }
 
-interface HttpResponseDto {
+interface HttpResponseMetaDto {
   status: number;
   headers: Record<string, string>;
-  body_b64: string;
 }
 
-interface WsEventPayload {
-  conn_id: string;
-  data?: string | null;
-  code?: number | null;
-  reason?: string | null;
+type WsChannelEvent =
+  | { event: "open" }
+  | { event: "message"; data: string }
+  | { event: "error"; message: string }
+  | { event: "close"; code?: number | null; reason?: string | null };
+
+const httpTextEncoder = new TextEncoder();
+const httpTextDecoder = new TextDecoder();
+
+export function encodeHttpRequestFrame(
+  meta: {
+    method: string;
+    url: string;
+    headers: Record<string, string>;
+    max_response_bytes?: number | null;
+    timeout_ms?: number | null;
+  },
+  body?: Uint8Array | null,
+): Uint8Array {
+  const metaBytes = httpTextEncoder.encode(JSON.stringify(meta));
+  const bodyLen = body?.byteLength ?? 0;
+  const out = new Uint8Array(4 + metaBytes.byteLength + bodyLen);
+  new DataView(out.buffer, out.byteOffset, out.byteLength).setUint32(0, metaBytes.byteLength, false);
+  out.set(metaBytes, 4);
+  if (body && bodyLen > 0) {
+    out.set(body, 4 + metaBytes.byteLength);
+  }
+  return out;
+}
+
+export function decodeHttpResponseFrame(buf: ArrayBuffer): {
+  status: number;
+  headers: Record<string, string>;
+  body: Uint8Array;
+} {
+  if (buf.byteLength < 4) {
+    throw new Error("Binary HTTP response frame truncated");
+  }
+  const metaLen = new DataView(buf).getUint32(0, false);
+  if (4 + metaLen > buf.byteLength) {
+    throw new Error("Binary HTTP response frame metadata truncated");
+  }
+  const meta = JSON.parse(
+    httpTextDecoder.decode(new Uint8Array(buf, 4, metaLen)),
+  ) as HttpResponseMetaDto;
+  const body = new Uint8Array(buf, 4 + metaLen).slice();
+  return { status: meta.status, headers: meta.headers, body };
+}
+
+export function decodeBatchDecryptFrame(
+  buf: ArrayBuffer,
+): Array<{ ok: true; plaintext: Uint8Array } | { ok: false; error: string }> {
+  if (buf.byteLength < 4) {
+    throw new Error("Batch decrypt response frame truncated");
+  }
+  const view = new DataView(buf);
+  const count = view.getUint32(0, false);
+  const out: Array<{ ok: true; plaintext: Uint8Array } | { ok: false; error: string }> = [];
+  let offset = 4;
+  for (let i = 0; i < count; i++) {
+    if (offset + 5 > buf.byteLength) {
+      throw new Error("Batch decrypt response entry header truncated");
+    }
+    const status = view.getUint8(offset);
+    const len = view.getUint32(offset + 1, false);
+    offset += 5;
+    if (offset + len > buf.byteLength) {
+      throw new Error("Batch decrypt response entry payload truncated");
+    }
+    const slice = new Uint8Array(buf, offset, len).slice();
+    offset += len;
+    if (status === 1) {
+      out.push({ ok: true, plaintext: slice });
+    } else {
+      out.push({ ok: false, error: httpTextDecoder.decode(slice) });
+    }
+  }
+  return out;
 }
 
 function mapKdf(params?: KdfParams) {
@@ -326,6 +397,41 @@ export function createTauriCryptoProvider(): CampfireCryptoProvider {
         }));
         const res = await invoke<boolean[]>("pqc_batch_verify_messages", { items: chunk });
         out.push(...res);
+      }
+      return out;
+    },
+    async batchDecryptMessages(items) {
+      if (items.length === 0) return [];
+      const MAX_BATCH = 256;
+      const out: Array<{ ok: true; plaintext: Uint8Array } | { ok: false; error: string }> = [];
+      for (let i = 0; i < items.length; i += MAX_BATCH) {
+        const slice = items.slice(i, i + MAX_BATCH);
+        const keyMap = new Map<string, { channel_id: string; epoch: number; cek_b64: string }>();
+        const chunkItems = slice.map((it) => {
+          const chNorm = it.channelId.trim().toLowerCase();
+          const k = `${chNorm}:${it.epoch}`;
+          if (!keyMap.has(k)) {
+            keyMap.set(k, {
+              channel_id: chNorm,
+              epoch: it.epoch,
+              cek_b64: b64Encode(it.cek),
+            });
+          }
+          return {
+            channel_id: it.channelId,
+            obj_uuid: it.objUuid,
+            author_id: it.authorId,
+            epoch: it.epoch,
+            nonce_b64: b64Encode(it.nonce),
+            ciphertext_b64: b64Encode(it.ciphertext),
+            reply_to_id: it.replyToId ?? null,
+          };
+        });
+        const buf = await invoke<ArrayBuffer>("pqc_batch_decrypt_messages", {
+          keys: Array.from(keyMap.values()),
+          items: chunkItems,
+        });
+        out.push(...decodeBatchDecryptFrame(buf));
       }
       return out;
     },
@@ -619,36 +725,37 @@ export function createTauriFetch(): typeof fetch {
         headers[k] = v;
       });
     }
-    let bodyB64: string | null = null;
+    let bodyBytes: Uint8Array | null = null;
     if (init?.body !== undefined && init?.body !== null) {
       if (typeof init.body === "string") {
-        bodyB64 = b64Encode(new TextEncoder().encode(init.body));
+        bodyBytes = httpTextEncoder.encode(init.body);
       } else if (init.body instanceof Uint8Array) {
-        bodyB64 = b64Encode(init.body);
+        bodyBytes = init.body;
       } else if (init.body instanceof ArrayBuffer) {
-        bodyB64 = b64Encode(new Uint8Array(init.body));
+        bodyBytes = new Uint8Array(init.body);
       } else if (ArrayBuffer.isView(init.body)) {
-        bodyB64 = b64Encode(
-          new Uint8Array(init.body.buffer, init.body.byteOffset, init.body.byteLength),
-        );
+        bodyBytes = new Uint8Array(init.body.buffer, init.body.byteOffset, init.body.byteLength);
       }
     }
 
-    const dto = await invoke<HttpResponseDto>("net_http_request", {
-      req: {
+    const frame = encodeHttpRequestFrame(
+      {
         method,
         url,
         headers,
-        body_b64: bodyB64,
         max_response_bytes: null,
         timeout_ms: null,
       },
-    });
-    const rawBody = b64Decode(dto.body_b64);
-    const bodyCopy = rawBody.byteLength > 0 ? new Uint8Array(rawBody) : null;
-    return new Response(dto.status === 204 || dto.status === 304 ? null : bodyCopy, {
-      status: dto.status,
-      headers: dto.headers,
+      bodyBytes,
+    );
+    const respBuf = await invoke<ArrayBuffer>("net_http_request", frame);
+    const decoded = decodeHttpResponseFrame(respBuf);
+    const emptyStatus = decoded.status === 204 || decoded.status === 205 || decoded.status === 304;
+    const bodyCopy =
+      !emptyStatus && decoded.body.byteLength > 0 ? new Uint8Array(decoded.body) : null;
+    return new Response(bodyCopy, {
+      status: decoded.status,
+      headers: decoded.headers,
     });
   }) as typeof fetch;
 }
@@ -806,8 +913,29 @@ export async function pickSavePath(suggestedFilename: string): Promise<PickedSav
 }
 
 export async function readApprovedImageBytes(fileToken: string, maxBytes?: number): Promise<Uint8Array> {
-  const b64 = await invoke<string>("fs_read_approved_image_bytes", { fileToken, maxBytes: maxBytes ?? null });
-  return b64Decode(b64);
+  const buf = await invoke<ArrayBuffer>("fs_read_approved_image_bytes", { fileToken, maxBytes: maxBytes ?? null });
+  return new Uint8Array(buf);
+}
+
+export async function hashApprovedFileSha384(fileToken: string): Promise<string> {
+  return invoke<string>("fs_hash_approved_file_sha384", { fileToken });
+}
+
+export async function readApprovedFileChunk(
+  fileToken: string,
+  offset: number,
+  maxBytes: number,
+): Promise<Uint8Array> {
+  const buf = await invoke<ArrayBuffer>("fs_read_approved_chunk", {
+    fileToken,
+    offset,
+    maxBytes,
+  });
+  return new Uint8Array(buf);
+}
+
+export async function releaseApprovedFileToken(fileToken: string): Promise<void> {
+  await invoke("fs_release_approved_token", { fileToken }).catch(() => {});
 }
 
 export async function streamEncryptAndUploadAttachmentFromPath(params: {
@@ -907,7 +1035,6 @@ export function createTauriWsFactory(): WsFactory {
     const connId = randomUuid();
     let readyState = 0; // CONNECTING
     const listeners = new Map<string, Array<(ev: any) => void>>();
-    const unlisteners: UnlistenFn[] = [];
 
     const emit = (type: string, ev: any) => {
       for (const fn of listeners.get(type) ?? []) {
@@ -915,53 +1042,36 @@ export function createTauriWsFactory(): WsFactory {
       }
     };
 
-    const cleanup = () => {
-      while (unlisteners.length > 0) {
-        const u = unlisteners.pop();
-        u?.();
+    const onEvent = new Channel<WsChannelEvent>();
+    onEvent.onmessage = (msg) => {
+      if (readyState === 3) return;
+      switch (msg.event) {
+        case "open":
+          readyState = 1;
+          emit("open", {});
+          break;
+        case "message":
+          emit("message", { data: msg.data });
+          break;
+        case "error":
+          emit("error", { message: msg.message || "ws error" });
+          break;
+        case "close":
+          readyState = 3;
+          emit("close", {
+            code: msg.code ?? 1000,
+            reason: msg.reason ?? "",
+          });
+          break;
       }
     };
 
-    void (async () => {
-      unlisteners.push(
-        await listen<WsEventPayload>("net-ws-open", (event) => {
-          if (event.payload.conn_id !== connId) return;
-          readyState = 1;
-          emit("open", {});
-        }),
-      );
-      unlisteners.push(
-        await listen<WsEventPayload>("net-ws-message", (event) => {
-          if (event.payload.conn_id !== connId) return;
-          emit("message", { data: event.payload.data ?? "" });
-        }),
-      );
-      unlisteners.push(
-        await listen<WsEventPayload>("net-ws-error", (event) => {
-          if (event.payload.conn_id !== connId) return;
-          emit("error", { message: event.payload.data ?? "ws error" });
-        }),
-      );
-      unlisteners.push(
-        await listen<WsEventPayload>("net-ws-close", (event) => {
-          if (event.payload.conn_id !== connId) return;
-          readyState = 3;
-          cleanup();
-          emit("close", {
-            code: event.payload.code ?? 1000,
-            reason: event.payload.reason ?? "",
-          });
-        }),
-      );
-      try {
-        await invoke("net_ws_connect", { connId, url });
-      } catch (err) {
-        readyState = 3;
-        cleanup();
-        emit("error", { message: String(err) });
-        emit("close", { code: 1006, reason: String(err) });
-      }
-    })();
+    void invoke("net_ws_connect", { connId, url, onEvent }).catch((err) => {
+      if (readyState === 3) return;
+      readyState = 3;
+      emit("error", { message: String(err) });
+      emit("close", { code: 1006, reason: String(err) });
+    });
 
     return {
       get readyState() {

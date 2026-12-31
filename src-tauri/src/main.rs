@@ -129,6 +129,7 @@ fn main() {
                 return;
             }
             if matches!(event, WindowEvent::Destroyed) {
+                window.app_handle().state::<ProxyState>().stop_all();
                 window.app_handle().state::<media::NativeMediaState>().stop_all();
                 window.app_handle().state::<P2pStreamState>().clear_all();
                 window.app_handle().state::<ApprovedFilePathsState>().clear_all();
@@ -140,12 +141,16 @@ fn main() {
                 {
                     api.prevent_close();
                     let _ = window.hide();
+                    let _ = window.app_handle().emit_to("main", "main-window-visibility", false);
                 } else {
+                    window.app_handle().state::<ProxyState>().stop_all();
                     window
                         .app_handle()
                         .state::<media::NativeMediaState>()
                         .stop_all();
                 }
+            } else if matches!(event, WindowEvent::Focused(true)) {
+                let _ = window.app_handle().emit_to("main", "main-window-visibility", true);
             } else if matches!(event, WindowEvent::Resized(_) | WindowEvent::Focused(false)) {
                 let tray_state = window.app_handle().state::<TrayState>();
                 if tray_state.available.load(Ordering::Relaxed)
@@ -153,6 +158,7 @@ fn main() {
                     && window.is_minimized().unwrap_or(false)
                 {
                     let _ = window.hide();
+                    let _ = window.app_handle().emit_to("main", "main-window-visibility", false);
                 }
             }
         })
@@ -198,6 +204,7 @@ fn main() {
             pqc::pqc_sign_message,
             pqc::pqc_verify_message_signature,
             pqc::pqc_batch_verify_messages,
+            pqc::pqc_batch_decrypt_messages,
             pqc::pqc_verify_migration_cert,
             pqc::pqc_derive_mek,
             pqc::pqc_encrypt_attachment_blob,
@@ -240,6 +247,11 @@ fn main() {
             store::store_switch_to_os_keyring,
             store::store_lock,
             store::store_upsert_account,
+            store::store_upsert_dm_ratchet,
+            store::store_delete_dm_ratchet,
+            store::store_upsert_channel_cek,
+            store::store_upsert_treekem_state,
+            store::store_delete_treekem_state,
             store::store_list_accounts_sealed,
             store::store_prune_channels,
             store::store_delete_account,
@@ -272,17 +284,12 @@ fn main() {
             // Native Linux Audio Output Detection & Routing
             audio::media_list_output_devices,
             audio::media_apply_output_device,
-            // Native Media Bridge (liblivekit_ffi probe, app audio loopback, capture sources)
+            // Native Media Bridge (app audio loopback & capture sources; native LiveKit FFI deferred to Phase 27)
             media::media_native_capabilities,
             media::media_list_audio_apps,
             media::media_start_app_audio_capture,
             media::media_stop_app_audio_capture,
             media::media_list_capture_sources,
-            media::media_native_connect,
-            media::media_native_disconnect,
-            media::media_native_update_sframe_key,
-            media::media_native_set_mic,
-            media::media_native_set_cam,
             // Cross-Platform Launch at Startup
             autostart::autostart_is_enabled,
             autostart::autostart_set_enabled,

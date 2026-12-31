@@ -831,6 +831,43 @@ export function App() {
       void manager.setGlobalPresence(next, prefsRef.current.sync_global_presence);
     }).then((fn) => unsubs.push(fn));
 
+    let trayLockTimer: number | null = null;
+    const clearTrayLockTimer = () => {
+      if (trayLockTimer !== null) {
+        window.clearTimeout(trayLockTimer);
+        trayLockTimer = null;
+      }
+    };
+    void listen<boolean>("main-window-visibility", (event) => {
+      const visible = Boolean(event.payload);
+      if (visible) {
+        clearTrayLockTimer();
+        return;
+      }
+      clearTrayLockTimer();
+      const minutes = Number(prefsRef.current.auto_lock_tray_minutes ?? 0);
+      if (minutes > 0) {
+        trayLockTimer = window.setTimeout(() => {
+          trayLockTimer = null;
+          if ((Number(prefsRef.current.auto_lock_tray_minutes ?? 0)) <= 0) return;
+          const curCall = callManager.getActive();
+          void callManager.leaveCall(curCall ? manager.getAccount(curCall.accountKey) : undefined);
+          setIncomingCall(null);
+          setOpenConvs([]);
+          setActiveConvKey(null);
+          setMessagesByConv(new Map());
+          void storeLock().then((st) => {
+            manager.dispose();
+            setKeystore(st);
+            setShowPrefs(false);
+          });
+        }, minutes * 60_000);
+      }
+    }).then((fn) => unsubs.push(() => {
+      clearTrayLockTimer();
+      fn();
+    }));
+
     void listen<{ accountKey: string; channelId: string }>("popout-hello", (ev) => {
       const { accountKey, channelId } = ev.payload;
       popoutConvsRef.current.add(`${accountKey}::${channelId}`);

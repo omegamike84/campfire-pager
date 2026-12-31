@@ -26,6 +26,7 @@ pub fn show_main_window(app: &AppHandle) {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
+        let _ = app.emit_to("main", "main-window-visibility", true);
     }
 }
 
@@ -142,6 +143,7 @@ pub fn tray_hide_main(
     if state.available.load(Ordering::Relaxed) {
         if let Some(win) = app.get_webview_window("main") {
             let _ = win.hide();
+            let _ = app.emit_to("main", "main-window-visibility", false);
             return Ok(true);
         }
     }

@@ -39,6 +39,7 @@ export interface PagerPreferences {
   unlock_mode: UnlockMode;
   sync_global_presence: boolean;
   global_presence: PresenceStatus;
+  auto_lock_tray_minutes?: number;
 }
 
 export const DEFAULT_PREFERENCES: PagerPreferences = {
@@ -71,6 +72,7 @@ export const DEFAULT_PREFERENCES: PagerPreferences = {
   unlock_mode: "os_keyring",
   sync_global_presence: true,
   global_presence: "online",
+  auto_lock_tray_minutes: 0,
 };
 
 export interface KeystoreStatus {
