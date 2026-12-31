@@ -58,6 +58,32 @@ export interface CallManagerDeps {
   getPlatform?: () => Promise<string>;
 }
 
+export interface NativeAudioEngineStatusDto {
+  ready_for_calls: boolean;
+  sframe_supported: boolean;
+  direct_ptt_gate: boolean;
+  dsp_supported: boolean;
+  transport_backend: string;
+  audio_backend: string;
+  detected_libraries: string[];
+  notes: string[];
+}
+
+export function selectAudioTransportBackend(
+  opts: { preferNativeAudio?: boolean; hasVideo?: boolean },
+  status: NativeAudioEngineStatusDto | null | undefined,
+): "native-audio" | "livekit-js" {
+  if (
+    opts.preferNativeAudio &&
+    !opts.hasVideo &&
+    status?.ready_for_calls === true &&
+    status?.sframe_supported === true
+  ) {
+    return "native-audio";
+  }
+  return "livekit-js";
+}
+
 export function selectPreferredVideoCodec(
   platform: string,
   availableCodecs?: readonly string[],

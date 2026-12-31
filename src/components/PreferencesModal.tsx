@@ -37,6 +37,13 @@ export function PreferencesModal(props: Props) {
   const [capturingKeybind, setCapturingKeybind] = useState<"ptt" | "mute" | null>(null);
   const [micLevel, setMicLevel] = useState(0);
   const [micTestActive, setMicTestActive] = useState(false);
+  const [nativeAudioStatus, setNativeAudioStatus] = useState<{
+    ready_for_calls: boolean;
+    sframe_supported: boolean;
+    direct_ptt_gate: boolean;
+    audio_backend: string;
+    notes: string[];
+  } | null>(null);
   const micCleanupRef = useRef<(() => void) | null>(null);
   const [reachabilityMode, setReachabilityMode] = useState<ReachabilityTier>("friends_only");
   const [selectedAccKey, setSelectedAccKey] = useState<string>("");
@@ -61,6 +68,25 @@ export function PreferencesModal(props: Props) {
       alive = false;
     };
   }, [tab, activeSecAccount?.accountKey]);
+
+  useEffect(() => {
+    if (tab !== "media") return;
+    let alive = true;
+    void invoke<{
+      ready_for_calls: boolean;
+      sframe_supported: boolean;
+      direct_ptt_gate: boolean;
+      audio_backend: string;
+      notes: string[];
+    }>("media_native_audio_status")
+      .then((st) => {
+        if (alive && st) setNativeAudioStatus(st);
+      })
+      .catch(() => null);
+    return () => {
+      alive = false;
+    };
+  }, [tab]);
 
   useEffect(() => {
     if (tab !== "media" && micCleanupRef.current) {
@@ -580,6 +606,29 @@ export function PreferencesModal(props: Props) {
                       {capturingKeybind === "mute" ? "Press key…" : "Bind Mute"}
                     </button>
                   </div>
+                </div>
+                <div class="tofu-card">
+                  <div class="tofu-title">Native Audio Engine (Experimental)</div>
+                  <label class="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(props.prefs.prefer_native_audio)}
+                      onChange={(e) =>
+                        props.onUpdatePrefs({
+                          prefer_native_audio: (e.target as HTMLInputElement).checked,
+                        })
+                      }
+                    />
+                    <span>Prefer Native Rust Audio Engine (Audio-Only Calls)</span>
+                  </label>
+                  {nativeAudioStatus && (
+                    <div class="small muted">
+                      SFrame v1: {nativeAudioStatus.sframe_supported ? "Ready" : "Unavailable"} ·
+                      Direct PTT: {nativeAudioStatus.direct_ptt_gate ? "Ready" : "Off"} ·
+                      Backend: <code>{nativeAudioStatus.audio_backend}</code> ·
+                      Transport: {nativeAudioStatus.ready_for_calls ? "Native" : "JS Fallback"}
+                    </div>
+                  )}
                 </div>
               </>
             )}

@@ -40,6 +40,7 @@ export interface PagerPreferences {
   sync_global_presence: boolean;
   global_presence: PresenceStatus;
   auto_lock_tray_minutes?: number;
+  prefer_native_audio?: boolean;
 }
 
 export const DEFAULT_PREFERENCES: PagerPreferences = {
@@ -73,6 +74,7 @@ export const DEFAULT_PREFERENCES: PagerPreferences = {
   sync_global_presence: true,
   global_presence: "online",
   auto_lock_tray_minutes: 0,
+  prefer_native_audio: false,
 };
 
 export interface KeystoreStatus {

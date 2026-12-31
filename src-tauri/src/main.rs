@@ -5,8 +5,8 @@ mod windows;
 
 pub(crate) use campfire_tauri_core::require_main_window;
 use campfire_tauri_core::{
-    audio, autostart, fs_stream, hotkeys, install_pq_tls_provider, media, net, pqc, proxy, store,
-    webview_guard,
+    audio, autostart, fs_stream, hotkeys, install_pq_tls_provider, media, native_audio, net, pqc,
+    proxy, store, webview_guard,
 };
 use autostart::{AutostartConfig, AutostartState};
 use fs_stream::{ApprovedFilePathsState, P2pStreamState};
@@ -69,6 +69,7 @@ fn main() {
         .manage(AutostartState::new(AutostartConfig::pager()))
         .manage(HotkeyState::default())
         .manage(media::NativeMediaState::default())
+        .manage(native_audio::NativeAudioEngineState::default())
         .manage(audio::AudioOutputRouterState::default())
         .manage(TrayState::default())
         .manage(windows::WindowLayoutState::default())
@@ -294,8 +295,13 @@ fn main() {
             media::media_native_capabilities,
             media::media_list_audio_apps,
             media::media_start_app_audio_capture,
+            media::media_start_app_audio_capture_channel,
             media::media_stop_app_audio_capture,
             media::media_list_capture_sources,
+            // Native Rust Audio Engine Foundation (SFrame v1, direct PTT gate, DSP/mixer)
+            native_audio::media_native_audio_status,
+            native_audio::media_native_audio_configure_ptt,
+            native_audio::media_native_audio_set_participant_gain,
             // Cross-Platform Launch at Startup
             autostart::autostart_is_enabled,
             autostart::autostart_set_enabled,
