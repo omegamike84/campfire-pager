@@ -1,6 +1,10 @@
 //! Independent pop-out chat/call windows anchored to the main session core.
 
-use campfire_tauri_core::store::PopoutScopeState;
+use campfire_tauri_core::popout::{
+    normalize_popout_kind, popout_dimensions_for_kind, sanitize_popout_id, sanitize_popout_title,
+    validate_popout_scope,
+};
+use campfire_tauri_core::store::{PopoutScopeEntry, PopoutScopeState};
 use std::sync::Mutex;
 use tauri::{AppHandle, LogicalSize, Manager, State, WebviewUrl, WebviewWindowBuilder};
 
@@ -58,16 +62,22 @@ pub async fn open_popout_window(
     kind: String,
 ) -> Result<(), String> {
     crate::require_main_window(&window)?;
-    let safe_id: String = popout_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .take(48)
-        .collect();
+    let safe_id = sanitize_popout_id(&popout_id);
     if safe_id.is_empty() {
         return Err("Invalid pop-out id".into());
     }
+    validate_popout_scope(&account_key, &channel_id)?;
+    let norm_kind = normalize_popout_kind(&kind);
+    let safe_title = sanitize_popout_title(&title);
+    let entry = PopoutScopeEntry {
+        account_key: account_key.clone(),
+        channel_id: channel_id.clone(),
+        kind: norm_kind.to_string(),
+        streamer_identity: None,
+    };
     let label = format!("popout-{safe_id}");
     if let Some(existing) = app.get_webview_window(&label) {
+        scope.register_entry(label, entry);
         let _ = existing.unminimize();
         let _ = existing.show();
         let _ = existing.set_focus();
@@ -75,18 +85,18 @@ pub async fn open_popout_window(
     }
     let encoded_ak = url::form_urlencoded::byte_serialize(account_key.as_bytes()).collect::<String>();
     let encoded_ch = url::form_urlencoded::byte_serialize(channel_id.as_bytes()).collect::<String>();
-    let encoded_kind = url::form_urlencoded::byte_serialize(kind.as_bytes()).collect::<String>();
-    let encoded_title = url::form_urlencoded::byte_serialize(title.as_bytes()).collect::<String>();
+    let encoded_kind = url::form_urlencoded::byte_serialize(norm_kind.as_bytes()).collect::<String>();
+    let encoded_title = url::form_urlencoded::byte_serialize(safe_title.as_bytes()).collect::<String>();
     let route = format!(
         "index.html?popout=1&accountKey={encoded_ak}&channelId={encoded_ch}&kind={encoded_kind}&title={encoded_title}"
     );
-    scope.register(label.clone(), account_key, channel_id);
-    if let Err(e) = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(route.into()))
-        .title(title)
-        .inner_size(520.0, 560.0)
-        .min_inner_size(340.0, 360.0)
-        .build()
-    {
+    scope.register_entry(label.clone(), entry);
+    let (init_w, init_h, min_w, min_h) = popout_dimensions_for_kind(norm_kind);
+    let builder = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(route.into()))
+        .title(&safe_title)
+        .inner_size(init_w, init_h)
+        .min_inner_size(min_w, min_h);
+    if let Err(e) = campfire_tauri_core::webview_guard::apply_webview_guards(builder).build() {
         scope.unregister(&label);
         return Err(format!("Failed creating pop-out window: {e}"));
     }

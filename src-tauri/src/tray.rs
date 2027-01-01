@@ -1,14 +1,9 @@
 //! System tray integration with graceful Linux fallback (`R-TRAY-LINUX`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State};
-
-const SCREEN_LOCK_CACHE_TTL: Duration = Duration::from_secs(2);
-static SCREEN_LOCK_CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
 
 pub struct TrayState {
     pub available: AtomicBool,
@@ -31,6 +26,7 @@ pub fn show_main_window(app: &AppHandle) {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
+        let _ = app.emit_to("main", "main-window-visibility", true);
     }
 }
 
@@ -147,46 +143,14 @@ pub fn tray_hide_main(
     if state.available.load(Ordering::Relaxed) {
         if let Some(win) = app.get_webview_window("main") {
             let _ = win.hide();
+            let _ = app.emit_to("main", "main-window-visibility", false);
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-fn probe_screen_locked_uncached() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(session_id) = std::env::var("XDG_SESSION_ID") {
-            if !session_id.trim().is_empty() {
-                if let Ok(output) = std::process::Command::new("loginctl")
-                    .args(["show-session", session_id.trim(), "-p", "LockedHint", "--value"])
-                    .output()
-                {
-                    if output.status.success() {
-                        let txt = String::from_utf8_lossy(&output.stdout);
-                        return txt.trim().eq_ignore_ascii_case("yes");
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
 #[tauri::command]
 pub async fn is_screen_locked() -> bool {
-    if let Ok(guard) = SCREEN_LOCK_CACHE.lock() {
-        if let Some((at, val)) = *guard {
-            if at.elapsed() < SCREEN_LOCK_CACHE_TTL {
-                return val;
-            }
-        }
-    }
-    let locked = tokio::task::spawn_blocking(probe_screen_locked_uncached)
-        .await
-        .unwrap_or(false);
-    if let Ok(mut guard) = SCREEN_LOCK_CACHE.lock() {
-        *guard = Some((Instant::now(), locked));
-    }
-    locked
+    campfire_tauri_core::screen_lock::is_screen_locked_bool().await
 }

@@ -39,6 +39,8 @@ export interface PagerPreferences {
   unlock_mode: UnlockMode;
   sync_global_presence: boolean;
   global_presence: PresenceStatus;
+  auto_lock_tray_minutes?: number;
+  prefer_native_audio?: boolean;
 }
 
 export const DEFAULT_PREFERENCES: PagerPreferences = {
@@ -71,6 +73,8 @@ export const DEFAULT_PREFERENCES: PagerPreferences = {
   unlock_mode: "os_keyring",
   sync_global_presence: true,
   global_presence: "online",
+  auto_lock_tray_minutes: 0,
+  prefer_native_audio: false,
 };
 
 export interface KeystoreStatus {
@@ -158,6 +162,7 @@ export interface ConversationRef {
   kind: "dm" | "group_dm" | "channel";
   title: string;
   serverName: string;
+  channelKind?: string;
   peerUserId?: string;
   peerHandle?: string;
   metaContactId?: string;

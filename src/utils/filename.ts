@@ -10,7 +10,7 @@ const MAX_FILENAME_LEN = 128;
  */
 export function sanitizeDownloadFilename(raw: string, fallback = "download.bin"): string {
   const cleaned = sanitizeUntrustedText(raw)
-    .replace(/[\\/:*?"<>|]/g, "_")
+    .replace(/[\\/:*?"<>|'`$\u2018-\u201F]/g, "_")
     .replace(/\s+/g, " ")
     .trim()
     .replace(/^\.+/, "")

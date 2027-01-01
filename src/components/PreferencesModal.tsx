@@ -37,8 +37,16 @@ export function PreferencesModal(props: Props) {
   const [capturingKeybind, setCapturingKeybind] = useState<"ptt" | "mute" | null>(null);
   const [micLevel, setMicLevel] = useState(0);
   const [micTestActive, setMicTestActive] = useState(false);
+  const [nativeAudioStatus, setNativeAudioStatus] = useState<{
+    ready_for_calls: boolean;
+    sframe_supported: boolean;
+    direct_ptt_gate: boolean;
+    audio_backend: string;
+    notes: string[];
+  } | null>(null);
   const micCleanupRef = useRef<(() => void) | null>(null);
   const [reachabilityMode, setReachabilityMode] = useState<ReachabilityTier>("friends_only");
+  const [quarantineUnpeered, setQuarantineUnpeered] = useState(true);
   const [selectedAccKey, setSelectedAccKey] = useState<string>("");
   const [contactCards, setContactCards] = useState<ContactCard[]>([]);
   const [contactCardUri, setContactCardUri] = useState("");
@@ -51,16 +59,55 @@ export function PreferencesModal(props: Props) {
   useEffect(() => {
     if (tab !== "security" || !activeSecAccount) return;
     let alive = true;
-    void activeSecAccount.client
-      .listContactCards()
-      .then((list) => {
-        if (alive) setContactCards(Array.isArray(list) ? list : []);
-      })
-      .catch(() => {});
+    void Promise.allSettled([
+      activeSecAccount.client.listContactCards(),
+      activeSecAccount.client.getMe(),
+    ]).then(([cardsRes, meRes]) => {
+      if (!alive) return;
+      if (cardsRes.status === "fulfilled") {
+        setContactCards(Array.isArray(cardsRes.value) ? cardsRes.value : []);
+      }
+      if (meRes.status === "fulfilled" && meRes.value) {
+        const tier = (meRes.value as { inbound_reachability?: string }).inbound_reachability;
+        if (
+          tier === "friends_only" ||
+          tier === "peered_servers" ||
+          tier === "constellation_servers" ||
+          tier === "message_requests" ||
+          tier === "contact_card_only"
+        ) {
+          setReachabilityMode(tier);
+        }
+        const qVal = (meRes.value as { quarantine_unpeered_requests?: boolean })
+          .quarantine_unpeered_requests;
+        if (typeof qVal === "boolean") {
+          setQuarantineUnpeered(qVal);
+        }
+      }
+    });
     return () => {
       alive = false;
     };
   }, [tab, activeSecAccount?.accountKey]);
+
+  useEffect(() => {
+    if (tab !== "media") return;
+    let alive = true;
+    void invoke<{
+      ready_for_calls: boolean;
+      sframe_supported: boolean;
+      direct_ptt_gate: boolean;
+      audio_backend: string;
+      notes: string[];
+    }>("media_native_audio_status")
+      .then((st) => {
+        if (alive && st) setNativeAudioStatus(st);
+      })
+      .catch(() => null);
+    return () => {
+      alive = false;
+    };
+  }, [tab]);
 
   useEffect(() => {
     if (tab !== "media" && micCleanupRef.current) {
@@ -370,6 +417,24 @@ export function PreferencesModal(props: Props) {
                   <input type="checkbox" checked={props.prefs.close_to_tray} onChange={(e) => props.onUpdatePrefs({ close_to_tray: (e.target as HTMLInputElement).checked })} />
                   <span>Closing main window hides to tray (keeps pop-outs & calls alive)</span>
                 </label>
+                <label class="field">
+                  <span>Auto-lock keystore after hidden in tray</span>
+                  <select
+                    aria-label="Auto-lock keystore after minutes hidden in tray"
+                    value={String(props.prefs.auto_lock_tray_minutes ?? 0)}
+                    onChange={(e) =>
+                      props.onUpdatePrefs({
+                        auto_lock_tray_minutes: Number((e.target as HTMLSelectElement).value) || 0,
+                      })
+                    }
+                  >
+                    <option value="0">Off</option>
+                    <option value="5">5 minutes</option>
+                    <option value="15">15 minutes</option>
+                    <option value="30">30 minutes</option>
+                    <option value="60">60 minutes</option>
+                  </select>
+                </label>
                 <label class="checkbox-row">
                   <input type="checkbox" checked={props.prefs.collapse_offline_group} onChange={(e) => props.onUpdatePrefs({ collapse_offline_group: (e.target as HTMLInputElement).checked })} />
                   <span>Collapse Offline category by default</span>
@@ -563,6 +628,29 @@ export function PreferencesModal(props: Props) {
                     </button>
                   </div>
                 </div>
+                <div class="tofu-card">
+                  <div class="tofu-title">Native Audio Engine (Experimental)</div>
+                  <label class="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(props.prefs.prefer_native_audio)}
+                      onChange={(e) =>
+                        props.onUpdatePrefs({
+                          prefer_native_audio: (e.target as HTMLInputElement).checked,
+                        })
+                      }
+                    />
+                    <span>Prefer Native Rust Audio Engine (Audio-Only Calls)</span>
+                  </label>
+                  {nativeAudioStatus && (
+                    <div class="small muted">
+                      SFrame v1: {nativeAudioStatus.sframe_supported ? "Ready" : "Unavailable"} ·
+                      Direct PTT: {nativeAudioStatus.direct_ptt_gate ? "Ready" : "Off"} ·
+                      Backend: <code>{nativeAudioStatus.audio_backend}</code> ·
+                      Transport: {nativeAudioStatus.ready_for_calls ? "Native" : "JS Fallback"}
+                    </div>
+                  )}
+                </div>
               </>
             )}
 
@@ -645,7 +733,7 @@ export function PreferencesModal(props: Props) {
                           const tier = (e.target as HTMLSelectElement).value as ReachabilityTier;
                           setReachabilityMode(tier);
                           void activeSecAccount.client
-                            .setReachability(tier)
+                            .setReachability(tier, { quarantineUnpeeredRequests: quarantineUnpeered })
                             .then(() => setContactMsg(`Reachability updated to ${tier}.`))
                             .catch((err: unknown) => setSecErr(String(err)));
                         }}
@@ -656,6 +744,24 @@ export function PreferencesModal(props: Props) {
                         <option value="message_requests">Message Requests</option>
                         <option value="contact_card_only">Contact Card Only</option>
                       </select>
+                      <span class="hint">
+                        Automatically syncs who can look up your keys, avatar, and WebFinger profile. Existing friends retain persistent leases.
+                      </span>
+                    </label>
+                    <label class="checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={quarantineUnpeered}
+                        onChange={(e) => {
+                          const checked = (e.target as HTMLInputElement).checked;
+                          setQuarantineUnpeered(checked);
+                          void activeSecAccount.client
+                            .setReachability(reachabilityMode, { quarantineUnpeeredRequests: checked })
+                            .then(() => setContactMsg("Request quarantine preference updated."))
+                            .catch((err: unknown) => setSecErr(String(err)));
+                        }}
+                      />
+                      <span>Quarantine cold requests from unpeered servers</span>
                     </label>
                     <div class="row-start">
                       <button

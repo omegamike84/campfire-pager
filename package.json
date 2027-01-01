@@ -5,10 +5,13 @@
   "description": "Lightweight AIM/ICQ/Pidgin-inspired multi-account desktop pager for Campfire (Tauri v2 + Pure-Rust PQ + @campfire/sdk)",
   "license": "Apache-2.0",
   "type": "module",
+  "engines": {
+    "node": ">=24.7.0"
+  },
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "test": "node --test test/chatFormat.test.ts test/securityAndP2p.test.ts test/storeUrl.test.ts test/phase166Cutover.test.ts test/storeClientAndTransfer.test.ts test/phase19Constellation.test.ts test/phase20RelayedCalls.test.ts test/phase20Parity.test.ts",
+    "test": "node --test test/chatFormat.test.ts test/securityAndP2p.test.ts test/storeUrl.test.ts test/phase166Cutover.test.ts test/storeClientAndTransfer.test.ts test/phase19Constellation.test.ts test/phase20RelayedCalls.test.ts test/phase20Parity.test.ts test/phase24.test.ts test/phase25.test.ts test/phase26.test.ts test/phase27.test.ts",
     "tauri": "tauri",
     "smoke": "node -e \"import('node:child_process').then(c=>process.exit(c.spawnSync('npx',['tauri','dev'],{stdio:'inherit',shell:true,env:{...process.env,CAMPFIRE_PAGER_SMOKE_CHECK:'1'}}).status??1))\""
   },

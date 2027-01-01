@@ -51,6 +51,7 @@ export async function storeUpsertAccount(
   username: string,
   enabled: boolean,
   payload: PersistedAccountPayload,
+  preserveGranular = false,
 ): Promise<void> {
   await invoke("store_upsert_account", {
     accountKey,
@@ -58,7 +59,57 @@ export async function storeUpsertAccount(
     username,
     enabled,
     payloadJson: JSON.stringify(payload),
+    preserveGranular,
   });
+}
+
+export async function storeUpsertDmRatchet(
+  accountKey: string,
+  dmId: string,
+  state: Record<string, any>,
+): Promise<void> {
+  await invoke("store_upsert_dm_ratchet", {
+    accountKey,
+    dmId,
+    stateJson: JSON.stringify(state),
+  });
+}
+
+export async function storeDeleteDmRatchet(accountKey: string, dmId: string): Promise<void> {
+  await invoke("store_delete_dm_ratchet", { accountKey, dmId });
+}
+
+export async function storeUpsertChannelCek(
+  accountKey: string,
+  channelId: string,
+  epoch: number,
+  cekB64: string,
+): Promise<void> {
+  await invoke("store_upsert_channel_cek", {
+    accountKey,
+    channelId,
+    epoch,
+    cekB64,
+  });
+}
+
+export async function storeUpsertTreekemState(
+  accountKey: string,
+  channelId: string,
+  state: Record<string, any>,
+): Promise<void> {
+  await invoke("store_upsert_treekem_state", {
+    accountKey,
+    channelId,
+    stateJson: JSON.stringify(state),
+  });
+}
+
+export async function storeDeleteTreekemState(
+  accountKey: string,
+  channelId: string,
+): Promise<void> {
+  await invoke("store_delete_treekem_state", { accountKey, channelId });
 }
 
 export async function storeListAccounts(): Promise<StoredAccountRow[]> {

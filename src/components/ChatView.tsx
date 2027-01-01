@@ -1,6 +1,13 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { storeSearchMessages } from "../sdk/storeClient";
+import type { PresenceStatus } from "@campfire/sdk/browser";
+import {
+  executeClientSlashCommand,
+  filterSlashCommands,
+  mergeSlashCommands,
+  type SlashCommandItem,
+} from "../utils/slashCommands";
 import { computeVirtualWindow, parseChatMessage, wrapSelection, type FormatNode } from "../utils/chatFormat";
 import { formatByteSize } from "../utils/filename";
 import type { AttachmentMeta, CachedMessage, ConversationRef, HistoryPageMeta, MessageBodyData, MetaContact, SearchHit } from "../types";
@@ -8,6 +15,7 @@ import { EmojiPicker } from "./EmojiPicker";
 import {
   IconClose,
   IconEdit,
+  IconFlame,
   IconPaperclip,
   IconPhone,
   IconPopOut,
@@ -84,6 +92,9 @@ interface Props {
   onDroppedFiles?: (files: Array<{ token: string; filename: string; size_bytes: number; mime_guess: string; header_b64: string }>) => void;
   onManageGroup?: () => void;
   onVerifyFingerprint?: () => void;
+  onChangeStatus?: (status: PresenceStatus) => void;
+  onNotify?: (msg: string) => void;
+  slashCommands?: SlashCommandItem[];
   onSwitchMetaRoute?: (accountKey: string, peerUserId: string) => void;
   onDownloadAttachment?: (meta: AttachmentMeta) => void;
   onJumpToSearchHit?: (hit: SearchHit) => void;
@@ -147,6 +158,7 @@ export function ChatView(props: Props) {
   const [windowEnd, setWindowEnd] = useState<number>(props.messages.length);
   const [dragActive, setDragActive] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
+  const [slashIdx, setSlashIdx] = useState(0);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const feedRef = useRef<HTMLDivElement>(null);
   const isAtBottomRef = useRef(true);
@@ -282,6 +294,15 @@ export function ChatView(props: Props) {
     });
   };
 
+  const mergedSlashCommands = useMemo(
+    () => mergeSlashCommands(props.slashCommands ?? []),
+    [props.slashCommands],
+  );
+  const slashSuggestions = useMemo(
+    () => filterSlashCommands(draft, mergedSlashCommands, 8),
+    [draft, mergedSlashCommands],
+  );
+
   const handleSubmit = async () => {
     const trimmed = draft.trim();
     if (!trimmed) return;
@@ -291,7 +312,16 @@ export function ChatView(props: Props) {
         await props.onEditMessage(editingId, trimmed);
         setEditingId(null);
       } else {
-        await props.onSendMessage(trimmed, replyTo?.message_id ?? null);
+        const handled = await executeClientSlashCommand(trimmed, {
+          availableCommands: mergedSlashCommands,
+          onSendText: (text) => props.onSendMessage(text, replyTo?.message_id ?? null),
+          onVerifyFingerprint: props.onVerifyFingerprint,
+          onChangeStatus: props.onChangeStatus,
+          onNotify: props.onNotify,
+        });
+        if (!handled) {
+          await props.onSendMessage(trimmed, replyTo?.message_id ?? null);
+        }
         setReplyTo(null);
         isAtBottomRef.current = true;
       }
@@ -317,6 +347,33 @@ export function ChatView(props: Props) {
       e.preventDefault();
       applyFormat("__");
       return;
+    }
+    if (slashSuggestions.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setSlashIdx((i) => (i + 1) % slashSuggestions.length);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setSlashIdx((i) => (i - 1 + slashSuggestions.length) % slashSuggestions.length);
+        return;
+      }
+      if (e.key === "Tab") {
+        e.preventDefault();
+        const cmd = slashSuggestions[slashIdx % slashSuggestions.length];
+        if (cmd) setDraft(`/${cmd.name} `);
+        return;
+      }
+      if (e.key === "Enter" && !e.shiftKey) {
+        const cmd = slashSuggestions[slashIdx % slashSuggestions.length];
+        const trimmed = draft.trim();
+        if (cmd && trimmed.startsWith("/") && !/\s/.test(trimmed) && trimmed.slice(1).toLowerCase() !== cmd.name.toLowerCase()) {
+          e.preventDefault();
+          setDraft(`/${cmd.name} `);
+          return;
+        }
+      }
     }
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
@@ -353,6 +410,8 @@ export function ChatView(props: Props) {
       <header class="chat-header">
         <div class="chat-header-title">
           <div class="chat-title-line">
+            {props.conversation.channelKind === "campfire" && <IconFlame size={15} />}
+            {(props.conversation.channelKind === "video" || props.conversation.channelKind === "voice") && <IconVideo size={15} />}
             <span>{props.conversation.title}</span>
             <span class="server-pill">{props.conversation.serverName}</span>
             <span class="e2ee-pill" title="Post-Quantum Hybrid E2EE">PQ E2EE</span>
@@ -658,6 +717,29 @@ export function ChatView(props: Props) {
             }}
             onClose={() => setShowEmoji(false)}
           />
+        )}
+        {slashSuggestions.length > 0 && (
+          <div class="slash-popup" role="listbox" aria-label="Slash commands">
+            {slashSuggestions.map((cmd, idx) => (
+              <button
+                key={`${cmd.name}::${cmd.botName ?? ""}`}
+                type="button"
+                role="option"
+                aria-selected={idx === slashIdx % slashSuggestions.length}
+                class={idx === slashIdx % slashSuggestions.length ? "slash-item active" : "slash-item"}
+                onClick={() => {
+                  setDraft(`/${cmd.name} `);
+                  inputRef.current?.focus();
+                }}
+              >
+                <span>
+                  <strong>/{cmd.name}</strong>
+                  {cmd.botName && <span class="muted"> · {cmd.botName}</span>}
+                </span>
+                <span class="muted small">{cmd.description}</span>
+              </button>
+            ))}
+          </div>
         )}
         <div class="composer-row">
           <textarea

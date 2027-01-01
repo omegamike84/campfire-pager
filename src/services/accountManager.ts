@@ -35,10 +35,18 @@ import {
   storeDeleteAccount,
   storeListAccounts,
   storeUpsertAccount,
+  storeUpsertChannelCek,
+  storeUpsertDmRatchet,
   storeUpsertMessages,
+  storeUpsertTreekemState,
   TauriPinStorage,
 } from "../sdk/storeClient";
 import type { CachedMessage, ConnectionState, PersistedAccountPayload } from "../types";
+
+export interface VideoChannelOccupant {
+  userId: string;
+  name: string;
+}
 
 export interface AccountRuntimeState {
   accountKey: string;
@@ -51,6 +59,7 @@ export interface AccountRuntimeState {
   friends: FriendEntry[];
   dms: DmThread[];
   channels: Channel[];
+  channelOccupants: Map<string, VideoChannelOccupant[]>;
   readStates: Map<string, ReadState>;
   dmRatchets: Map<string, PortableSpqrDoubleRatchet>;
   missingHistoricalKeysNotice: boolean;
@@ -111,11 +120,98 @@ export class AccountManager {
   private reconnectAttempts = new Map<string, number>();
   private connectedOnce = new Set<string>();
   private refreshTimers = new Map<string, number>();
+  private lastWsFrameAt = new Map<string, number>();
+  private wakeProbeTimers = new Map<string, number>();
+  private lifecycleAttached = false;
   private pingTimer: number | null = null;
   private listeners = new Set<(ev: ManagerEvent) => void>();
+  private inflightPrekeyReplenish = new Map<string, Promise<void>>();
+  private persistQueues = new Map<string, Promise<void>>();
+  private wsConvQueues = new Map<string, Promise<void>>();
   private globalPresence: PresenceStatus = "online";
   private syncGlobalPresence = true;
   private disposed = false;
+
+  private enqueueSerial(
+    map: Map<string, Promise<void>>,
+    key: string,
+    task: () => Promise<void>,
+  ): Promise<void> {
+    const prev = map.get(key) ?? Promise.resolve();
+    const run = prev.catch(() => {}).then(task);
+    map.set(key, run);
+    void run.finally(() => {
+      if (map.get(key) === run) map.delete(key);
+    });
+    return run;
+  }
+
+  async replenishPrekeysIfLow(accountKey: string): Promise<void> {
+    const existingPromise = this.inflightPrekeyReplenish.get(accountKey);
+    if (existingPromise) return existingPromise;
+    const work = (async () => {
+      const acc = this.accounts.get(accountKey);
+      if (!acc || !acc.enabled || this.disposed) return;
+      try {
+        const countResp = await acc.client.getPrekeyCount();
+        const opkCount = Number(
+          countResp.opk_remaining ??
+            countResp.one_time_prekey_count ??
+            countResp.opk_count ??
+            countResp.count ??
+            0,
+        );
+        const hasSpk = Boolean(countResp.has_signed_prekey ?? countResp.signed_prekey_id);
+        if (hasSpk && opkCount >= 20) return;
+        const existing = acc.payload.prekey_state as
+          | {
+              signed_prekey_id?: number;
+              next_opk_id?: number;
+              spk_x25519_priv_b64?: string;
+              spk_mlkem_priv_b64?: string;
+              one_time_prekeys?: Record<string, unknown>;
+            }
+          | undefined;
+        const signedPrekeyId =
+          hasSpk && existing?.signed_prekey_id
+            ? existing.signed_prekey_id
+            : (Number(existing?.signed_prekey_id ?? 0) + 1) || 1;
+        const startOpkId = Number(existing?.next_opk_id ?? 1);
+        const { uploadPayload, localState } = await acc.client.generatePrekeyBundlePayload(
+          this.mlkem,
+          { signedPrekeyId, opkCount: 32, startOpkId },
+        );
+        await acc.client.uploadPrekeys(uploadPayload);
+        const mergedOpks = {
+          ...(existing?.one_time_prekeys && typeof existing.one_time_prekeys === "object"
+            ? existing.one_time_prekeys
+            : {}),
+          ...((localState as { one_time_prekeys?: Record<string, unknown> }).one_time_prekeys ?? {}),
+        };
+        acc.payload.prekey_state = {
+          ...(hasSpk && existing?.spk_x25519_priv_b64 ? existing : {}),
+          ...localState,
+          ...(hasSpk && existing?.spk_x25519_priv_b64
+            ? {
+                spk_x25519_priv_b64: existing.spk_x25519_priv_b64,
+                spk_mlkem_priv_b64: existing.spk_mlkem_priv_b64,
+              }
+            : {}),
+          one_time_prekeys: mergedOpks,
+          next_opk_id: startOpkId + 32,
+        };
+        await this.persistAccount(accountKey);
+      } catch {
+        // Fail-soft when server does not support prekeys or is temporarily unavailable.
+      }
+    })();
+    this.inflightPrekeyReplenish.set(accountKey, work);
+    try {
+      await work;
+    } finally {
+      this.inflightPrekeyReplenish.delete(accountKey);
+    }
+  }
 
   onEvent(listener: (ev: ManagerEvent) => void): () => void {
     this.listeners.add(listener);
@@ -175,6 +271,7 @@ export class AccountManager {
         friends: [],
         dms: [],
         channels: [],
+        channelOccupants: new Map(),
         readStates: new Map(),
         dmRatchets,
         missingHistoricalKeysNotice: false,
@@ -241,7 +338,7 @@ export class AccountManager {
       if (!pkState || !pkState.spk_x25519_priv_b64 || !pkState.spk_mlkem_priv_b64) {
         return null;
       }
-      const { ratchet } = await respondPortablePqxdh({
+      const { ratchet, consumedOpkId } = await respondPortablePqxdh({
         dmId: channelId,
         localPrekeyState: pkState,
         pqxdhInit: pqxdhInit as PqxdhInitMetadata,
@@ -249,15 +346,10 @@ export class AccountManager {
       });
       const normCid = channelId.trim().toLowerCase();
       (liveAcc?.dmRatchets ?? dmRatchets).set(normCid, ratchet);
-      if (liveAcc) {
-        liveAcc.payload.dm_ratchet_states = this.exportDmRatchetStates(liveAcc);
-        void storeUpsertAccount(
-          accKey,
-          liveAcc.payload.server_url,
-          liveAcc.payload.username,
-          liveAcc.enabled,
-          liveAcc.payload,
-        ).catch(() => {});
+      // Persist deleted OPK & new responder ratchet immediately so replays cannot succeed.
+      void this.persistAccount(accKey).catch(() => {});
+      if (consumedOpkId !== null) {
+        void this.replenishPrekeysIfLow(accKey).catch(() => {});
       }
       return ratchet;
     });
@@ -311,6 +403,7 @@ export class AccountManager {
       friends: [],
       dms: [],
       channels: [],
+      channelOccupants: new Map(),
       readStates: new Map(),
       dmRatchets: new Map(),
       missingHistoricalKeysNotice: Boolean(options.missingHistoricalKeys),
@@ -351,6 +444,7 @@ export class AccountManager {
       }
     }
     this.accounts.delete(accountKey);
+    this.persistQueues.delete(accountKey);
     await storeDeleteAccount(accountKey);
     this.emit({ type: "accounts_changed" });
   }
@@ -370,30 +464,186 @@ export class AccountManager {
   }
 
   async persistAccount(accountKey: string): Promise<void> {
-    const acc = this.accounts.get(accountKey);
-    if (!acc) return;
-    acc.payload.access_token = acc.client.getAccessToken();
-    acc.payload.refresh_token = acc.client.getRefreshToken();
-    acc.payload.cek_keyring = acc.client.exportKeyring();
-    acc.payload.dm_ratchet_states = this.exportDmRatchetStates(acc);
-    await storeUpsertAccount(
-      accountKey,
-      acc.payload.server_url,
-      acc.payload.username,
-      acc.enabled,
-      acc.payload,
-    );
+    return this.enqueueSerial(this.persistQueues, accountKey, async () => {
+      const acc = this.accounts.get(accountKey);
+      if (!acc) return;
+      acc.payload.access_token = acc.client.getAccessToken();
+      acc.payload.refresh_token = acc.client.getRefreshToken();
+      acc.payload.cek_keyring = acc.client.exportKeyring();
+      acc.payload.dm_ratchet_states = this.exportDmRatchetStates(acc);
+      acc.payload.treekem_states = acc.client.exportTreekemStates();
+      await storeUpsertAccount(
+        accountKey,
+        acc.payload.server_url,
+        acc.payload.username,
+        acc.enabled,
+        acc.payload,
+      );
+    });
+  }
+
+  /** Persist only base account metadata (tokens, presence) without touching granular crypto rows. */
+  async persistAccountMetadata(accountKey: string): Promise<void> {
+    return this.enqueueSerial(this.persistQueues, accountKey, async () => {
+      const acc = this.accounts.get(accountKey);
+      if (!acc) return;
+      acc.payload.access_token = acc.client.getAccessToken();
+      acc.payload.refresh_token = acc.client.getRefreshToken();
+      await storeUpsertAccount(
+        accountKey,
+        acc.payload.server_url,
+        acc.payload.username,
+        acc.enabled,
+        acc.payload,
+        true,
+      );
+    });
+  }
+
+  /** Incrementally persist a single mutated DM SPQR ratchet state row (O(1) write). */
+  async persistDmRatchet(accountKey: string, channelId: string): Promise<void> {
+    const normCid = channelId.trim().toLowerCase();
+    return this.enqueueSerial(this.persistQueues, `${accountKey}:dm:${normCid}`, async () => {
+      const acc = this.accounts.get(accountKey);
+      if (!acc) return;
+      const ratchet = acc.dmRatchets.get(normCid);
+      if (!ratchet) return;
+      const state = ratchet.exportState();
+      if (!acc.payload.dm_ratchet_states) acc.payload.dm_ratchet_states = {};
+      acc.payload.dm_ratchet_states[normCid] = state;
+      await storeUpsertDmRatchet(accountKey, normCid, state);
+    });
+  }
+
+  /** Incrementally persist all cached CEK epochs for a single channel. */
+  async persistChannelCek(accountKey: string, channelId: string): Promise<void> {
+    const normCid = channelId.trim().toLowerCase();
+    return this.enqueueSerial(this.persistQueues, `${accountKey}:cek:${normCid}`, async () => {
+      const acc = this.accounts.get(accountKey);
+      if (!acc) return;
+      const keyring = acc.client.exportKeyring();
+      const prefix = `${normCid}:`;
+      for (const [k, cekB64] of Object.entries(keyring)) {
+        if (!k.toLowerCase().startsWith(prefix)) continue;
+        const epStr = k.slice(prefix.length);
+        const epoch = Number.parseInt(epStr, 10);
+        if (Number.isFinite(epoch) && epoch > 0 && cekB64) {
+          acc.payload.cek_keyring[k] = cekB64;
+          await storeUpsertChannelCek(accountKey, normCid, epoch, cekB64);
+        }
+      }
+    });
+  }
+
+  /** Incrementally persist a single channel's TreeKEM state row. */
+  async persistTreekemState(accountKey: string, channelId: string): Promise<void> {
+    const normCid = channelId.trim().toLowerCase();
+    return this.enqueueSerial(this.persistQueues, `${accountKey}:tk:${normCid}`, async () => {
+      const acc = this.accounts.get(accountKey);
+      if (!acc) return;
+      const all = acc.client.exportTreekemStates();
+      const state = all[normCid] ?? all[channelId];
+      if (!state) return;
+      if (!acc.payload.treekem_states) acc.payload.treekem_states = {};
+      acc.payload.treekem_states[normCid] = state;
+      await storeUpsertTreekemState(accountKey, normCid, state);
+    });
+  }
+
+  private readonly handleNetworkOrResume = (): void => {
+    if (this.disposed) return;
+    const probeStartedAt = Date.now();
+    for (const [accountKey, acc] of this.accounts.entries()) {
+      if (!acc.enabled || acc.connection === "auth_required") continue;
+      if (acc.connection === "reconnecting") {
+        const prev = this.reconnectTimers.get(accountKey);
+        if (prev !== undefined) {
+          window.clearTimeout(prev);
+          this.reconnectTimers.delete(accountKey);
+        }
+        void this.startAccountSession(accountKey);
+        continue;
+      }
+      if (acc.connection === "connected") {
+        try {
+          acc.client.sendWsPing();
+        } catch {
+          this.forceReconnectDeadSocket(accountKey);
+          continue;
+        }
+        const prevProbe = this.wakeProbeTimers.get(accountKey);
+        if (prevProbe !== undefined) window.clearTimeout(prevProbe);
+        const timer = window.setTimeout(() => {
+          this.wakeProbeTimers.delete(accountKey);
+          const cur = this.accounts.get(accountKey);
+          if (!cur || !cur.enabled || cur.connection !== "connected" || this.disposed) return;
+          if ((this.lastWsFrameAt.get(accountKey) ?? 0) < probeStartedAt) {
+            this.forceReconnectDeadSocket(accountKey);
+          }
+        }, 5_000);
+        this.wakeProbeTimers.set(accountKey, timer);
+      }
+    }
+  };
+
+  private readonly handleVisibilityChange = (): void => {
+    if (typeof document !== "undefined" && document.visibilityState === "visible") {
+      this.handleNetworkOrResume();
+    }
+  };
+
+  private attachLifecycleListeners(): void {
+    if (this.lifecycleAttached) return;
+    this.lifecycleAttached = true;
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("online", this.handleNetworkOrResume);
+    }
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("visibilitychange", this.handleVisibilityChange);
+    }
+  }
+
+  private detachLifecycleListeners(): void {
+    if (!this.lifecycleAttached) return;
+    this.lifecycleAttached = false;
+    if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+      window.removeEventListener("online", this.handleNetworkOrResume);
+    }
+    if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+      document.removeEventListener("visibilitychange", this.handleVisibilityChange);
+    }
+  }
+
+  private forceReconnectDeadSocket(accountKey: string): void {
+    const ws = this.wsMap.get(accountKey);
+    if (ws) {
+      try {
+        ws.close(1006, "pong_timeout");
+      } catch {
+        this.wsMap.delete(accountKey);
+        this.scheduleReconnect(accountKey);
+      }
+      return;
+    }
+    this.scheduleReconnect(accountKey);
   }
 
   private startPingLoop(): void {
+    this.attachLifecycleListeners();
     if (this.pingTimer !== null) window.clearInterval(this.pingTimer);
     this.pingTimer = window.setInterval(() => {
-      for (const acc of this.accounts.values()) {
+      const now = Date.now();
+      for (const [accountKey, acc] of this.accounts.entries()) {
         if (acc.connection === "connected") {
+          const last = this.lastWsFrameAt.get(accountKey) ?? 0;
+          if (last > 0 && now - last > 65_000) {
+            this.forceReconnectDeadSocket(accountKey);
+            continue;
+          }
           try {
             acc.client.sendWsPing();
           } catch {
-            // socket may be closing
+            this.forceReconnectDeadSocket(accountKey);
           }
         }
       }
@@ -411,6 +661,12 @@ export class AccountManager {
       window.clearTimeout(rft);
       this.refreshTimers.delete(accountKey);
     }
+    const wpt = this.wakeProbeTimers.get(accountKey);
+    if (wpt !== undefined) {
+      window.clearTimeout(wpt);
+      this.wakeProbeTimers.delete(accountKey);
+    }
+    this.lastWsFrameAt.delete(accountKey);
     const ws = this.wsMap.get(accountKey);
     if (ws) {
       try {
@@ -439,7 +695,7 @@ export class AccountManager {
           return;
         }
         await acc.client.refreshSession();
-        await this.persistAccount(accountKey);
+        await this.persistAccountMetadata(accountKey);
       }
 
       const info = await acc.client.getInfo(true);
@@ -522,7 +778,7 @@ export class AccountManager {
 
     let latest = acc.client.getLatestChannelCek(channelId);
     if (latest && latest.epoch >= knownEpoch && (!options.forceRefresh || latest.epoch > beforeEpoch)) {
-      await this.persistAccount(accountKey);
+      await this.persistChannelCek(accountKey, channelId);
       this.emit({ type: "cek_updated", accountKey, channelId });
       return latest;
     }
@@ -533,6 +789,7 @@ export class AccountManager {
       dm = acc.dms.find((d) => d.channel_id === channelId);
     } else {
       acc.channels = await acc.client.listChannels().catch(() => acc.channels);
+      this.hydrateChannelOccupants(acc, acc.channels);
       ch = acc.channels.find((c) => c.id === channelId);
       if (!ch) {
         acc.dms = await acc.client.listDms().catch(() => acc.dms);
@@ -545,7 +802,7 @@ export class AccountManager {
 
     latest = acc.client.getLatestChannelCek(channelId);
     if (latest && latest.epoch >= serverEpoch && (!options.forceRefresh || latest.epoch > beforeEpoch)) {
-      await this.persistAccount(accountKey);
+      await this.persistChannelCek(accountKey, channelId);
       this.emit({ type: "cek_updated", accountKey, channelId });
       return latest;
     }
@@ -558,7 +815,7 @@ export class AccountManager {
       }
       latest = acc.client.getLatestChannelCek(channelId);
       if (latest && latest.epoch >= serverEpoch && (!options.forceRefresh || latest.epoch > beforeEpoch)) {
-        await this.persistAccount(accountKey);
+        await this.persistChannelCek(accountKey, channelId);
         this.emit({ type: "cek_updated", accountKey, channelId });
         return latest;
       }
@@ -580,7 +837,7 @@ export class AccountManager {
         await acc.client.createEpoch(channelId, 1, "initial");
         const cek = await acc.client.wrapAndUploadCek(channelId, 1, { isDm });
         setLocalEpoch(1);
-        await this.persistAccount(accountKey);
+        await this.persistChannelCek(accountKey, channelId);
         this.emit({ type: "cek_updated", accountKey, channelId });
         this.emit({ type: "accounts_changed" });
         return { epoch: 1, cek };
@@ -592,7 +849,7 @@ export class AccountManager {
           await acc.client.fetchAndUnwrapEnvelopes(channelId, 1).catch(() => 0);
           const got = acc.client.getLatestChannelCek(channelId);
           if (got && got.epoch >= 1) {
-            await this.persistAccount(accountKey);
+            await this.persistChannelCek(accountKey, channelId);
             this.emit({ type: "cek_updated", accountKey, channelId });
             return got;
           }
@@ -608,7 +865,7 @@ export class AccountManager {
       await acc.client.createEpoch(channelId, nextEpoch, "new_device");
       const cek = await acc.client.wrapAndUploadCek(channelId, nextEpoch, { isDm });
       setLocalEpoch(nextEpoch);
-      await this.persistAccount(accountKey);
+      await this.persistChannelCek(accountKey, channelId);
       this.emit({ type: "cek_updated", accountKey, channelId });
       this.emit({ type: "accounts_changed" });
       return { epoch: nextEpoch, cek };
@@ -620,7 +877,7 @@ export class AccountManager {
         await acc.client.fetchAndUnwrapEnvelopes(channelId, 1).catch(() => 0);
         const got = acc.client.getLatestChannelCek(channelId);
         if (got) {
-          await this.persistAccount(accountKey);
+          await this.persistChannelCek(accountKey, channelId);
           this.emit({ type: "cek_updated", accountKey, channelId });
           return got;
         }
@@ -665,8 +922,8 @@ export class AccountManager {
 
     const renamed = await this.decryptGroupDmNames(acc);
     if (updatedChannelIds.length > 0) {
-      await this.persistAccount(accountKey);
       for (const cid of updatedChannelIds) {
+        await this.persistChannelCek(accountKey, cid);
         this.emit({ type: "cek_updated", accountKey, channelId: cid });
       }
     }
@@ -690,6 +947,7 @@ export class AccountManager {
     acc.friends = friends;
     acc.dms = dms;
     acc.channels = channels;
+    this.hydrateChannelOccupants(acc, channels);
     acc.readStates = new Map(readStates.map((r) => [r.channel_id, r]));
 
     await this.decryptGroupDmNames(acc);
@@ -715,7 +973,28 @@ export class AccountManager {
 
     const ws = acc.client.connectWs(
       (event) => {
-        void this.handleWsEvent(accountKey, event);
+        this.lastWsFrameAt.set(accountKey, Date.now());
+        const evType = String(event?.type ?? "");
+        const pl =
+          event?.payload && typeof event.payload === "object"
+            ? (event.payload as Record<string, any>)
+            : event;
+        const cid = String(pl?.channel_id ?? pl?.dm_id ?? event?.channel_id ?? "");
+        if (
+          cid &&
+          (evType === "message_created" ||
+            evType === "message_edited" ||
+            evType === "new_message" ||
+            evType === "treekem_commit")
+        ) {
+          void this.enqueueSerial(
+            this.wsConvQueues,
+            `${accountKey}::${cid.toLowerCase()}`,
+            () => this.handleWsEvent(accountKey, event),
+          );
+        } else {
+          void this.handleWsEvent(accountKey, event);
+        }
       },
       {
         onClose: () => {
@@ -756,7 +1035,7 @@ export class AccountManager {
     const timer = window.setTimeout(async () => {
       try {
         await acc.client.refreshSession();
-        await this.persistAccount(accountKey);
+        await this.persistAccountMetadata(accountKey);
         if (acc.connection === "connected") {
           try {
             acc.client.reauthWs();
@@ -779,6 +1058,7 @@ export class AccountManager {
     const payload = (frame.payload && typeof frame.payload === "object" ? frame.payload : frame) as Record<string, any>;
 
     if (type === "auth_ok") {
+      this.lastWsFrameAt.set(accountKey, Date.now());
       const isReconnect = this.connectedOnce.has(accountKey);
       this.connectedOnce.add(accountKey);
       this.reconnectAttempts.set(accountKey, 0);
@@ -794,6 +1074,10 @@ export class AccountManager {
       }
       this.emit({ type: "session_ready", accountKey, isReconnect });
       this.emit({ type: "accounts_changed" });
+      return;
+    }
+
+    if (type === "pong") {
       return;
     }
 
@@ -851,8 +1135,11 @@ export class AccountManager {
           verified: dec.signature_valid,
         };
         await storeUpsertMessages([cached]);
-        if (unwrappedNewCek || this.hasActiveDmRatchet(accountKey, channelId)) {
-          await this.persistAccount(accountKey);
+        if (unwrappedNewCek) {
+          await this.persistChannelCek(accountKey, channelId);
+        }
+        if (this.hasActiveDmRatchet(accountKey, channelId)) {
+          await this.persistDmRatchet(accountKey, channelId);
         }
         await this.ackDmMessagesIfNeeded(
           accountKey,
@@ -913,7 +1200,7 @@ export class AccountManager {
       }
       const count = await acc.client.fetchAndUnwrapEnvelopes(channelId, 1).catch(() => 0);
       if (count > 0) {
-        await this.persistAccount(accountKey);
+        await this.persistChannelCek(accountKey, channelId);
         await this.decryptGroupDmNames(acc);
         this.emit({ type: "cek_updated", accountKey, channelId });
         this.emit({ type: "accounts_changed" });
@@ -927,7 +1214,7 @@ export class AccountManager {
       if (channelId) {
         const count = await acc.client.fetchAndUnwrapEnvelopes(channelId, 1).catch(() => 0);
         if (count > 0) {
-          await this.persistAccount(accountKey);
+          await this.persistChannelCek(accountKey, channelId);
           await this.decryptGroupDmNames(acc);
           this.emit({ type: "cek_updated", accountKey, channelId });
           this.emit({ type: "accounts_changed" });
@@ -948,7 +1235,8 @@ export class AccountManager {
           const ch = acc.channels.find((c) => c.id === channelId);
           if (ch && latest.epoch > ch.current_key_epoch) ch.current_key_epoch = latest.epoch;
         }
-        await this.persistAccount(accountKey);
+        await this.persistTreekemState(accountKey, channelId);
+        await this.persistChannelCek(accountKey, channelId);
         await this.decryptGroupDmNames(acc);
         this.emit({ type: "cek_updated", accountKey, channelId });
         this.emit({ type: "accounts_changed" });
@@ -1005,6 +1293,37 @@ export class AccountManager {
       return;
     }
 
+    if (type === "occupancy_update") {
+      const channelId = String(payload.channel_id ?? "");
+      if (!channelId) return;
+      const ch = acc.channels.find((c) => c.id.toLowerCase() === channelId.toLowerCase());
+      const occCount = Number(payload.occupant_count);
+      if (ch && Number.isFinite(occCount)) {
+        (ch as Channel & { occupant_count?: number }).occupant_count = occCount;
+      }
+      const keyId = ch?.id ?? channelId;
+      if (Array.isArray(payload.occupants)) {
+        const nextOcc: VideoChannelOccupant[] = [];
+        for (const raw of payload.occupants) {
+          if (!raw || typeof raw !== "object") continue;
+          const rec = raw as Record<string, unknown>;
+          const uid = String(rec.user_id ?? "").trim();
+          if (!uid) continue;
+          const name = String(rec.display_name ?? rec.username ?? "").replace(/\s+/g, " ").trim();
+          nextOcc.push({ userId: uid, name });
+        }
+        if (nextOcc.length > 0) {
+          acc.channelOccupants.set(keyId, nextOcc);
+        } else {
+          acc.channelOccupants.delete(keyId);
+        }
+      } else if (Number.isFinite(occCount) && occCount <= 0) {
+        acc.channelOccupants.delete(keyId);
+      }
+      this.emit({ type: "accounts_changed" });
+      return;
+    }
+
     if (type === "retention_updated") {
       const channelId = String(payload.channel_id ?? "").toLowerCase();
       const dm = acc.dms.find((d) => d.channel_id.toLowerCase() === channelId);
@@ -1022,12 +1341,20 @@ export class AccountManager {
       return;
     }
 
-    if (type === "friend_request" || type === "friend_updated" || type === "friendship_updated") {
-      if (type === "friend_request") {
+    if (
+      type === "friend_request" ||
+      type === "friend_request_received" ||
+      type === "friend_updated" ||
+      type === "friendship_updated"
+    ) {
+      if (
+        (type === "friend_request" || type === "friend_request_received") &&
+        !Boolean(payload.is_quarantined)
+      ) {
         this.emit({
           type: "friend_request",
           accountKey,
-          fromHandle: String(payload.from_handle ?? payload.username ?? "Someone"),
+          fromHandle: String(payload.from_handle ?? payload.peer_handle ?? payload.username ?? "Someone"),
         });
       }
       void this.refreshDirectoryState(accountKey);
@@ -1076,6 +1403,36 @@ export class AccountManager {
     }
   }
 
+  private hydrateChannelOccupants(acc: AccountRuntimeState, channels: Channel[]): void {
+    for (const ch of channels) {
+      if (ch.type !== "video" && ch.type !== "voice") {
+        acc.channelOccupants.delete(ch.id);
+        continue;
+      }
+      const ext = ch as Channel & {
+        occupant_count?: number;
+        occupants?: Array<{ user_id?: unknown; display_name?: unknown; username?: unknown }>;
+      };
+      if (Array.isArray(ext.occupants)) {
+        const nextOcc: VideoChannelOccupant[] = [];
+        for (const raw of ext.occupants) {
+          if (!raw || typeof raw !== "object") continue;
+          const uid = String(raw.user_id ?? "").trim();
+          if (!uid) continue;
+          const name = String(raw.display_name ?? raw.username ?? "").replace(/\s+/g, " ").trim();
+          nextOcc.push({ userId: uid, name });
+        }
+        if (nextOcc.length > 0) {
+          acc.channelOccupants.set(ch.id, nextOcc);
+        } else {
+          acc.channelOccupants.delete(ch.id);
+        }
+      } else if (Number(ext.occupant_count) === 0) {
+        acc.channelOccupants.delete(ch.id);
+      }
+    }
+  }
+
   async setGlobalPresence(status: PresenceStatus, syncAll: boolean): Promise<void> {
     this.globalPresence = status;
     this.syncGlobalPresence = syncAll;
@@ -1105,7 +1462,7 @@ export class AccountManager {
         // ignore
       }
     }
-    await this.persistAccount(accountKey);
+    await this.persistAccountMetadata(accountKey);
     this.emit({ type: "accounts_changed" });
   }
 
@@ -1133,7 +1490,7 @@ export class AccountManager {
     }
     acc.dmRatchets.set(normCid, ratchet);
     acc.client.setDmRatchet(normCid, ratchet);
-    await this.persistAccount(accountKey);
+    await this.persistDmRatchet(accountKey, normCid);
   }
 
   hasActiveDmRatchet(accountKey: string, channelId: string): boolean {
@@ -1231,10 +1588,19 @@ export class AccountManager {
 
   dispose(): void {
     this.disposed = true;
+    this.detachLifecycleListeners();
     if (this.pingTimer !== null) {
       window.clearInterval(this.pingTimer);
       this.pingTimer = null;
     }
+    for (const timer of this.wakeProbeTimers.values()) {
+      window.clearTimeout(timer);
+    }
+    this.wakeProbeTimers.clear();
+    this.lastWsFrameAt.clear();
+    this.inflightPrekeyReplenish.clear();
+    this.persistQueues.clear();
+    this.wsConvQueues.clear();
     for (const key of [...this.accounts.keys()]) {
       this.stopAccountTimersAndWs(key);
       const acc = this.accounts.get(key);

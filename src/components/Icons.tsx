@@ -230,3 +230,19 @@ export function IconClose(props: IconProps) {
     </Svg>
   );
 }
+
+export function IconFlame(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M12 2c1 4 5 5.5 5 10a5 5 0 0 1-10 0c0-2.1 1.1-3.8 2-5 .3 1.4 1 2 1.8 2C11.7 7 12 4.5 12 2Z" />
+    </Svg>
+  );
+}
+
+export function IconHash(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M4 9h16M4 15h16M10 3 8 21M16 3l-2 18" />
+    </Svg>
+  );
+}
